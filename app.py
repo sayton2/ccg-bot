@@ -513,6 +513,103 @@ def to_lat(text):
     cleaned = text.replace(" ", "-").replace("_", "-")
     return "".join(RULES.get(c, c) for c in cleaned)
 
+def normalize_card_query(text):
+    """Нормализация запроса/имени карты для нечёткого поиска."""
+    t = (text or '').strip().lower().replace('ё', 'е')
+    t = re.sub(r'[«»\"\'`.,!?;:()\[\]{}]', ' ', t)
+    t = re.sub(r'[\s\-_/]+', ' ', t).strip()
+    return t
+
+def get_card_title_catalog():
+    """Каталог названий карт/героев из локальной базы ep-ccg."""
+    try:
+        db = ensure_game_db()
+    except Exception:
+        return []
+    titles = set()
+    for bucket in (
+        (db.get('by_title') or {}).values(),
+        (db.get('heroes') or {}).values(),
+        (db.get('cards') or {}).values(),
+    ):
+        for ent in bucket:
+            title = str((ent or {}).get('title') or '').strip()
+            if title:
+                titles.add(title)
+    return sorted(titles)
+
+def score_card_name(query, title):
+    """Оценка похожести запроса и названия (0..1)."""
+    q = normalize_card_query(query)
+    t = normalize_card_query(title)
+    if not q or not t:
+        return 0.0
+    if q == t:
+        return 1.0
+    if t.startswith(q) or q.startswith(t):
+        return 0.93
+    if q in t:
+        return 0.78 + 0.14 * (len(q) / max(len(t), 1))
+    q_tokens = q.split()
+    t_tokens = set(t.split())
+    if q_tokens and all(
+        any(tok.startswith(qt) or qt in tok for tok in t_tokens)
+        for qt in q_tokens
+    ):
+        return 0.72
+    ratio = difflib.SequenceMatcher(None, q, t).ratio()
+    q2 = q.replace(' ', '')
+    t2 = t.replace(' ', '')
+    ratio2 = difflib.SequenceMatcher(None, q2, t2).ratio()
+    # get_close_matches-style boost for near typos
+    return max(ratio, ratio2)
+
+def fuzzy_find_cards(query, limit=5, min_score=0.55):
+    """Топ похожих карт по запросу."""
+    q = normalize_card_query(query)
+    if not q:
+        return []
+    scored = []
+    for title in get_card_title_catalog():
+        s = score_card_name(q, title)
+        if s >= min_score:
+            scored.append((s, title))
+    scored.sort(key=lambda x: (-x[0], len(x[1]), x[1]))
+    out, seen = [], set()
+    for s, title in scored:
+        key = normalize_card_query(title)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({'title': title, 'score': round(s, 3)})
+        if len(out) >= limit:
+            break
+    return out
+
+def resolve_card_query(query):
+    """
+    Нечёткий резолв имени карты.
+    Возвращает:
+      ('exact', 'Имя')
+      ('choices', ['Имя1', 'Имя2', ...])
+      ('none', ['Похожее1', ...])  # может быть пустым
+    """
+    matches = fuzzy_find_cards(query, limit=5, min_score=0.55)
+    if not matches:
+        weak = fuzzy_find_cards(query, limit=3, min_score=0.38)
+        return 'none', [m['title'] for m in weak]
+
+    best = matches[0]
+    if best['score'] >= 0.92:
+        return 'exact', best['title']
+    if len(matches) == 1 and best['score'] >= 0.60:
+        return 'exact', best['title']
+    if best['score'] >= 0.78 and (
+        len(matches) == 1 or best['score'] - matches[1]['score'] >= 0.10
+    ):
+        return 'exact', best['title']
+    return 'choices', [m['title'] for m in matches]
+
 # ==================== API-ПОИСК КАРТЫ ====================
 
 def resolve_card_meta(card_name_ru):
@@ -2341,27 +2438,62 @@ def handle_message(vk_session, message_obj):
     if not chosen_command:
         return
 
-    card_name_ru = text_clean[len(chosen_command) + 1:].strip().lower()
-    if not card_name_ru:
+    card_query = text_clean[len(chosen_command) + 1:].strip()
+    if not card_query:
+        vk_session.method('messages.send', {
+            'peer_id': peer_id,
+            'message': f"Использование: {chosen_command} <имя карты>\nПример: {chosen_command} Афари",
+            'random_id': rnd_id(),
+        })
         return
 
-    cache_key  = f"{chosen_command}_{card_name_ru}"
-    game_title = "Берсерк Герои" if chosen_command == "!бго" else "Берсерк Классика"
-    response_msg = f"🃏 [{game_title}] Карта: {card_name_ru.capitalize()}\n\nБаза карт: ep-ccg.ru"
+    status, payload = resolve_card_query(card_query)
+    if status == 'choices':
+        lines = [f"🔎 По запросу «{card_query}» найдено несколько карт:"]
+        for i, title in enumerate(payload, 1):
+            lines.append(f"{i}. {title}")
+        lines.append(f"\nУточните команду:\n{chosen_command} <точное имя>")
+        vk_session.method('messages.send', {
+            'peer_id': peer_id, 'message': "\n".join(lines), 'random_id': rnd_id()
+        })
+        return
+    if status == 'none':
+        msg = f"Карта не найдена: «{card_query}»"
+        if payload:
+            msg += "\n\nВозможно, вы имели в виду:\n" + "\n".join(f"• {t}" for t in payload)
+            msg += f"\n\nПопробуйте: {chosen_command} <имя из списка>"
+        vk_session.method('messages.send', {
+            'peer_id': peer_id, 'message': msg, 'random_id': rnd_id()
+        })
+        return
 
-    if cache_key in ATTACHMENT_CACHE:
+    card_name_ru = payload  # точное/лучшее имя из каталога
+    card_name_norm = normalize_card_query(card_name_ru)
+    query_norm = normalize_card_query(card_query)
+    cache_key = f"{chosen_command}_{card_name_norm}"
+    cache_key_query = f"{chosen_command}_{query_norm}"
+    game_title = "Берсерк Герои" if chosen_command == "!бго" else "Берсерк Классика"
+    response_msg = f"🃏 [{game_title}] Карта: {card_name_ru}\n\nБаза карт: ep-ccg.ru"
+    if query_norm != card_name_norm:
+        response_msg = (
+            f"🃏 [{game_title}] Карта: {card_name_ru}\n"
+            f"(по запросу «{card_query}»)\n\nБаза карт: ep-ccg.ru"
+        )
+
+    cached = ATTACHMENT_CACHE.get(cache_key) or ATTACHMENT_CACHE.get(cache_key_query)
+    if cached:
         vk_session.method('messages.send', {
             'peer_id': peer_id, 'message': response_msg,
-            'attachment': ATTACHMENT_CACHE[cache_key], 'random_id': rnd_id()
+            'attachment': cached, 'random_id': rnd_id()
         })
         return
 
     photo_content, _ = download_card_image_fast(card_name_ru)
     full_filename = "api"
     if not photo_content:
-        cleaned_text  = card_name_ru.replace(" ", "-").replace("_", "-")
+        cleaned_text = card_name_norm.replace(" ", "-")
         card_name_lat = to_lat(cleaned_text)
-        prefix        = "bgo-" if chosen_command == "!бго" else "bk-"
+        prefix = "bgo-" if chosen_command == "!бго" else "bk-"
         ideal_filename = prefix + card_name_lat + ".webp"
         headers = {'User-Agent': 'Mozilla/5.0'}
         photo_content = _try_fetch_filename(ideal_filename, headers)
@@ -2378,6 +2510,7 @@ def handle_message(vk_session, message_obj):
             card_jpeg = prepare_card_square_jpeg(photo_content)
             attachment = upload_and_get_attachment(vk_session, card_jpeg, 'card.jpg', peer_id)
             ATTACHMENT_CACHE[cache_key] = attachment
+            ATTACHMENT_CACHE[cache_key_query] = attachment
             vk_session.method('messages.send', {
                 'peer_id': peer_id, 'message': response_msg,
                 'attachment': attachment, 'random_id': rnd_id()
@@ -2389,8 +2522,14 @@ def handle_message(vk_session, message_obj):
                 'peer_id': peer_id, 'message': f"Ошибка: {e}", 'random_id': rnd_id()
             })
     else:
+        # Карта есть в каталоге имён, но картинка не скачалась — всё же предложим соседей
+        alts = fuzzy_find_cards(card_query, limit=4, min_score=0.45)
+        msg = f"Карта «{card_name_ru}» найдена в базе, но изображение недоступно ({full_filename})."
+        other = [a['title'] for a in alts if normalize_card_query(a['title']) != card_name_norm]
+        if other:
+            msg += "\n\nДругие похожие:\n" + "\n".join(f"• {t}" for t in other[:3])
         vk_session.method('messages.send', {
-            'peer_id': peer_id, 'message': f"Карта не найдена: {full_filename}", 'random_id': rnd_id()
+            'peer_id': peer_id, 'message': msg, 'random_id': rnd_id()
         })
 
 def _safe_handle(vk_session, message_obj):
