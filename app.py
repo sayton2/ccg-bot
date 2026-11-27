@@ -194,8 +194,41 @@ def _normalize_contest_chats(raw):
         out.append(cid)
     return out
 
+def _normalize_info_links(raw):
+    """Список полезных ссылок: [{title, url}, ...]."""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if isinstance(item, dict):
+            title = str(item.get('title') or item.get('name') or '').strip()
+            url = str(item.get('url') or item.get('link') or '').strip()
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            title, url = str(item[0]).strip(), str(item[1]).strip()
+        elif isinstance(item, str) and '|' in item:
+            title, url = [x.strip() for x in item.split('|', 1)]
+        else:
+            continue
+        if title and url:
+            out.append({'title': title, 'url': url})
+    return out
+
+def _normalize_promocodes(raw):
+    """Список промокодов: [{text}, ...]."""
+    out = []
+    if not isinstance(raw, list):
+        return out
+    for item in raw:
+        if isinstance(item, dict):
+            text = str(item.get('text') or item.get('code') or '').strip()
+        else:
+            text = str(item or '').strip()
+        if text:
+            out.append({'text': text})
+    return out
+
 def _normalize_bot_state(data):
-    """Единая схема: scores, state, meta, contest_chats (чаты с викториной)."""
+    """Единая схема: scores, state, meta, contest_chats, info_links, promocodes."""
     if not isinstance(data, dict):
         data = {}
     return {
@@ -205,6 +238,8 @@ def _normalize_bot_state(data):
         'contest_chats': _normalize_contest_chats(
             data.get('contest_chats', data.get('chats'))
         ),
+        'info_links': _normalize_info_links(data.get('info_links')),
+        'promocodes': _normalize_promocodes(data.get('promocodes')),
         'updated_at': data.get('updated_at') or moscow_now().isoformat(),
     }
 
@@ -214,6 +249,8 @@ def _snapshot_bot_state():
         'state': CONTEST_STATE,
         'meta': CONTEST_META,
         'contest_chats': CONTEST_CHATS,
+        'info_links': INFO_LINKS,
+        'promocodes': PROMOCODES,
         'updated_at': moscow_now().isoformat(),
     })
 
@@ -416,6 +453,8 @@ _contests_data = load_bot_state()
 CHAT_SCORES    = _contests_data['scores']
 CONTEST_STATE  = _contests_data['state']
 CONTEST_META   = _contests_data.get('meta') or {}
+INFO_LINKS     = list(_contests_data.get('info_links') or [])
+PROMOCODES     = list(_contests_data.get('promocodes') or [])
 # Чаты конкурса: приоритет Gist/bot_data → legacy contest_chats.json → env (только дополняет)
 CONTEST_CHATS  = list(_contests_data.get('contest_chats') or [])
 if not CONTEST_CHATS:
@@ -443,8 +482,8 @@ elif _BOT_STATE_SOURCE == 'gist' and CONTEST_CHATS:
 ensure_gist_worker()
 
 print(
-    f"[CACHE] Стихий: {len(ELEMENT_CACHE)}, Чатов в конкурсе: {len(CONTEST_CHATS)} "
-    f"(source={_BOT_STATE_SOURCE})",
+    f"[CACHE] Стихий: {len(ELEMENT_CACHE)}, Чатов в конкурсе: {len(CONTEST_CHATS)}, "
+    f"инфо={len(INFO_LINKS)}, промо={len(PROMOCODES)} (source={_BOT_STATE_SOURCE})",
     flush=True,
 )
 
@@ -1741,6 +1780,134 @@ def end_contest_timeout(vk_session):
 def is_owner(user_id):
     return OWNER_ID and user_id == OWNER_ID
 
+# ==================== !инфо / !промокоды ====================
+
+def format_info_links():
+    if not INFO_LINKS:
+        return "ℹ️ Пока нет сохранённых ссылок.\nАдмин: !инфо + Название | https://..."
+    lines = ["ℹ️ Полезные паблики и ссылки:"]
+    for i, item in enumerate(INFO_LINKS, 1):
+        lines.append(f"{i}. {item['title']}\n{item['url']}")
+    return "\n\n".join(lines)
+
+def format_promocodes():
+    if not PROMOCODES:
+        return "🎟 Сейчас нет активных промокодов.\nАдмин: !промо + текст"
+    lines = ["🎟 Актуальные промокоды:\n"]
+    for i, item in enumerate(PROMOCODES, 1):
+        lines.append(f"{i}. {item['text']}")
+    return "\n".join(lines)
+
+def add_info_link(title, url):
+    title = (title or '').strip()
+    url = (url or '').strip()
+    if not title or not url:
+        return False, "Нужны название и ссылка.\nПример: !инфо + Берсерк | https://vk.com/..."
+    if not re.match(r'^https?://', url, re.I):
+        return False, "Ссылка должна начинаться с http:// или https://"
+    INFO_LINKS.append({'title': title, 'url': url})
+    save_bot_state(sync_gist=True, flush_now=True)
+    return True, f"✅ Добавлено (#{len(INFO_LINKS)}): {title}"
+
+def remove_info_link(index_1based):
+    try:
+        idx = int(index_1based) - 1
+    except Exception:
+        return False, "Укажите номер пункта, например: !инфо - 2"
+    if idx < 0 or idx >= len(INFO_LINKS):
+        return False, f"Нет пункта №{index_1based}. Сейчас в списке: {len(INFO_LINKS)}"
+    removed = INFO_LINKS.pop(idx)
+    save_bot_state(sync_gist=True, flush_now=True)
+    return True, f"✅ Удалено: {removed['title']}"
+
+def add_promocode(text):
+    text = (text or '').strip()
+    if not text:
+        return False, "Укажите текст промокода.\nПример: !промо + CODE26 — скидка до 30.11"
+    PROMOCODES.append({'text': text})
+    save_bot_state(sync_gist=True, flush_now=True)
+    return True, f"✅ Промокод добавлен (#{len(PROMOCODES)})"
+
+def remove_promocode(index_1based):
+    try:
+        idx = int(index_1based) - 1
+    except Exception:
+        return False, "Укажите номер, например: !промо - 1"
+    if idx < 0 or idx >= len(PROMOCODES):
+        return False, f"Нет промокода №{index_1based}. Сейчас: {len(PROMOCODES)}"
+    removed = PROMOCODES.pop(idx)
+    save_bot_state(sync_gist=True, flush_now=True)
+    return True, f"✅ Удалено: {removed['text']}"
+
+def handle_info_command(vk_session, peer_id, user_id, text_clean):
+    """!инфо | !инфо + Название | url | !инфо - N"""
+    body = text_clean[len("!инфо"):].strip()
+    if not body:
+        vk_session.method('messages.send', {
+            'peer_id': peer_id, 'message': format_info_links(), 'random_id': rnd_id()
+        })
+        return
+
+    if not is_owner(user_id):
+        vk_session.method('messages.send', {
+            'peer_id': peer_id,
+            'message': "❌ Менять список ссылок может только владелец бота.\nСмотреть: !инфо",
+            'random_id': rnd_id(),
+        })
+        return
+
+    if body.startswith('+'):
+        payload = body[1:].strip()
+        if '|' not in payload:
+            msg = "Формат: !инфо + Название | https://vk.com/..."
+        else:
+            title, url = [x.strip() for x in payload.split('|', 1)]
+            _, msg = add_info_link(title, url)
+    elif body.startswith('-'):
+        _, msg = remove_info_link(body[1:].strip())
+    else:
+        msg = (
+            "Команды:\n"
+            "!инфо — список\n"
+            "!инфо + Название | https://... — добавить\n"
+            "!инфо - 2 — удалить пункт №2"
+        )
+    vk_session.method('messages.send', {
+        'peer_id': peer_id, 'message': msg, 'random_id': rnd_id()
+    })
+
+def handle_promo_command(vk_session, peer_id, user_id, text_clean, prefix):
+    """!промокоды / !промо | + текст | - N"""
+    body = text_clean[len(prefix):].strip()
+    if not body:
+        vk_session.method('messages.send', {
+            'peer_id': peer_id, 'message': format_promocodes(), 'random_id': rnd_id()
+        })
+        return
+
+    if not is_owner(user_id):
+        vk_session.method('messages.send', {
+            'peer_id': peer_id,
+            'message': "❌ Менять промокоды может только владелец бота.\nСмотреть: !промокоды",
+            'random_id': rnd_id(),
+        })
+        return
+
+    if body.startswith('+'):
+        _, msg = add_promocode(body[1:].strip())
+    elif body.startswith('-'):
+        _, msg = remove_promocode(body[1:].strip())
+    else:
+        msg = (
+            "Команды:\n"
+            "!промокоды — список\n"
+            "!промо + CODE — описание — добавить\n"
+            "!промо - 1 — удалить №1"
+        )
+    vk_session.method('messages.send', {
+        'peer_id': peer_id, 'message': msg, 'random_id': rnd_id()
+    })
+
 def add_contest_chat(peer_id):
     if peer_id not in CONTEST_CHATS:
         CONTEST_CHATS.append(int(peer_id))
@@ -2054,6 +2221,33 @@ def handle_message(vk_session, message_obj):
                 'peer_id': peer_id, 'message': "❌ Только владелец бота может смотреть список чатов.",
                 'random_id': rnd_id()
             })
+        return
+
+    if text_lower == "!инфо" or text_lower.startswith("!инфо ") or text_lower.startswith("!инфо+") or text_lower.startswith("!инфо-"):
+        # нормализуем "!инфо+" / "!инфо-" → с пробелом для парсера
+        cmd = text_clean
+        if text_lower.startswith("!инфо+") or text_lower.startswith("!инфо-"):
+            cmd = "!инфо " + text_clean[len("!инфо"):].lstrip()
+        handle_info_command(vk_session, peer_id, user_id, cmd)
+        return
+
+    if (
+        text_lower == "!промокоды" or text_lower.startswith("!промокоды ")
+        or text_lower == "!промо" or text_lower.startswith("!промо ")
+        or text_lower.startswith("!промо+") or text_lower.startswith("!промо-")
+        or text_lower.startswith("!промокоды+") or text_lower.startswith("!промокоды-")
+    ):
+        if text_lower.startswith("!промокоды"):
+            prefix = "!промокоды"
+            cmd = text_clean
+            if text_lower.startswith("!промокоды+") or text_lower.startswith("!промокоды-"):
+                cmd = "!промокоды " + text_clean[len("!промокоды"):].lstrip()
+        else:
+            prefix = "!промо"
+            cmd = text_clean
+            if text_lower.startswith("!промо+") or text_lower.startswith("!промо-"):
+                cmd = "!промо " + text_clean[len("!промо"):].lstrip()
+        handle_promo_command(vk_session, peer_id, user_id, cmd, prefix)
         return
 
     in_contest = peer_id in CONTEST_CHATS
