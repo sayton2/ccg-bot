@@ -553,50 +553,119 @@ def get_card_title_catalog():
     return sorted(titles)
 
 def _title_contains_query(query, title):
-    """Запрос — подстрока/часть слова в названии (гном, лучник, …)."""
+    """
+    Запрос реально присутствует в названии:
+    — целое слово / начало слова (≥3 букв);
+    — или подстрока целиком в названии (≥3 букв).
+    Короткие запросы (1–2 буквы) — только точное слово.
+    """
     q = normalize_card_query(query)
     t = normalize_card_query(title)
     if not q or not t:
         return False
+    tokens = t.split()
+    if q in tokens:
+        return True
+    if len(q) < 3:
+        return False
     if q in t:
         return True
-    return any(tok.startswith(q) or q in tok for tok in t.split())
+    # префикс слова: «гном» → «Гном-стрелок», но не «кот» → «Кощей»
+    min_prefix = min(3, len(q))
+    return any(len(tok) >= len(q) and tok.startswith(q) and len(q) >= min_prefix for tok in tokens)
+
+def _levenshtein(a, b, max_dist=3):
+    """Расстояние Левенштейна с ранним выходом, если > max_dist."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if abs(la - lb) > max_dist:
+        return max_dist + 1
+    if la > lb:
+        a, b = b, a
+        la, lb = lb, la
+    prev = list(range(la + 1))
+    for i, cb in enumerate(b, 1):
+        cur = [i] + [0] * la
+        row_min = cur[0]
+        for j, ca in enumerate(a, 1):
+            ins = cur[j - 1] + 1
+            delete = prev[j] + 1
+            sub = prev[j - 1] + (0 if ca == cb else 1)
+            cur[j] = min(ins, delete, sub)
+            if cur[j] < row_min:
+                row_min = cur[j]
+        if row_min > max_dist:
+            return max_dist + 1
+        prev = cur
+    return prev[la]
+
+def _typo_max_dist(query):
+    """Допустимая опечатка: 2 буквы для коротких, 3 для длинных запросов."""
+    n = len(query or '')
+    if n < 3:
+        return 0
+    if n <= 5:
+        return 2
+    return 3
+
+def _typo_distance(query, title):
+    """
+    Мин. расстояние опечатки запроса к названию / его словам.
+    0 = точное совпадение куска; None = слишком далеко.
+    """
+    q = normalize_card_query(query)
+    t = normalize_card_query(title)
+    if not q or not t:
+        return None
+    max_d = _typo_max_dist(q)
+    if max_d <= 0:
+        return 0 if q == t else None
+
+    candidates = [t, t.replace(' ', '')]
+    candidates.extend(t.split())
+    best = None
+    for cand in candidates:
+        if not cand:
+            continue
+        if abs(len(cand) - len(q)) > max_d:
+            continue
+        # не сравниваем короткое слово с сильно более длинным токеном без порога длины
+        if len(cand) >= len(q) + max_d + 1:
+            continue
+        d = _levenshtein(q, cand, max_dist=max_d)
+        if d > max_d:
+            continue
+        if best is None or d < best:
+            best = d
+            if best == 0:
+                return 0
+    return best
 
 def score_card_name(query, title):
-    """Оценка похожести запроса и названия (0..1)."""
+    """
+    Оценка похожести только по вхождению / опечатке 2–3 буквы.
+    1.0 exact, ~0.9 substring, 0.7–0.85 typo, иначе 0.
+    """
     q = normalize_card_query(query)
     t = normalize_card_query(title)
     if not q or not t:
         return 0.0
     if q == t:
         return 1.0
-    # Короткий префикс («гном» в «Гном-стрелок») не должен быть = почти exact
-    if t.startswith(q):
+    if _title_contains_query(q, title):
+        # чем ближе длина — тем выше
         frac = len(q) / max(len(t), 1)
-        if frac >= 0.85:
-            return 0.96
-        if frac >= 0.55:
-            return 0.86
-        return 0.80
-    if q.startswith(t) and len(t) >= 3:
-        return 0.90
-    if q in t:
-        return 0.76 + 0.12 * (len(q) / max(len(t), 1))
-    q_tokens = q.split()
-    t_tokens = set(t.split())
-    if q_tokens and all(
-        any(tok.startswith(qt) or qt in tok for tok in t_tokens)
-        for qt in q_tokens
-    ):
-        return 0.72
-    ratio = difflib.SequenceMatcher(None, q, t).ratio()
-    q2 = q.replace(' ', '')
-    t2 = t.replace(' ', '')
-    ratio2 = difflib.SequenceMatcher(None, q2, t2).ratio()
-    return max(ratio, ratio2)
+        return 0.88 + 0.1 * min(frac, 1.0)
+    dist = _typo_distance(q, title)
+    if dist is None or dist <= 0:
+        return 0.0
+    max_d = _typo_max_dist(q)
+    # 1 буква → ~0.85, max_d букв → ~0.70
+    return 0.85 - 0.15 * ((dist - 1) / max(max_d, 1))
 
-def fuzzy_find_cards(query, limit=8, min_score=0.52):
-    """Топ похожих карт по запросу."""
+def fuzzy_find_cards(query, limit=8, min_score=0.70):
+    """Топ карт: только вхождение слова или опечатка 2–3 буквы."""
     q = normalize_card_query(query)
     if not q:
         return []
@@ -620,49 +689,66 @@ def fuzzy_find_cards(query, limit=8, min_score=0.52):
 def resolve_card_query(query):
     """
     Нечёткий резолв имени карты.
+    Варианты только если:
+      — слово/часть есть в нескольких названиях, или
+      — опечатка на 2–3 буквы.
     Возвращает:
       ('exact', 'Имя')
       ('choices', ['Имя1', 'Имя2', ...])
-      ('none', ['Похожее1', ...])  # может быть пустым
+      ('none', ['Похожее1', ...])  # только близкие опечатки, иначе []
     """
     qn = normalize_card_query(query)
-    matches = fuzzy_find_cards(query, limit=10, min_score=0.50)
-    if not matches:
-        weak = fuzzy_find_cards(query, limit=5, min_score=0.36)
-        return 'none', [m['title'] for m in weak]
+    if not qn:
+        return 'none', []
 
-    best = matches[0]
-    # Только полное совпадение имени — сразу карта
-    if normalize_card_query(best['title']) == qn or best['score'] >= 0.999:
-        return 'exact', best['title']
+    catalog = get_card_title_catalog()
 
-    # «гном» / «лучник»: несколько карт содержат запрос → всегда список на выбор
-    substring_hits = [m['title'] for m in matches if _title_contains_query(qn, m['title'])]
-    if len(substring_hits) >= 2:
-        # добираем все вхождения из каталога, не только топ fuzzy
-        all_hits = []
-        seen = set()
-        for title in get_card_title_catalog():
-            if not _title_contains_query(qn, title):
-                continue
-            key = normalize_card_query(title)
-            if key in seen:
-                continue
-            seen.add(key)
-            all_hits.append(title)
-        all_hits.sort(key=lambda t: (normalize_card_query(t).find(qn), len(t), t))
-        return 'choices', all_hits[:12]
+    # 1) Точное имя
+    for title in catalog:
+        if normalize_card_query(title) == qn:
+            return 'exact', title
 
-    if len(matches) == 1 and best['score'] >= 0.60:
-        return 'exact', best['title']
+    # 2) Запрос присутствует в названиях (гном, лучник, кощей…)
+    substr_hits = []
+    seen = set()
+    for title in catalog:
+        if not _title_contains_query(qn, title):
+            continue
+        key = normalize_card_query(title)
+        if key in seen:
+            continue
+        seen.add(key)
+        substr_hits.append(title)
+    substr_hits.sort(key=lambda t: (normalize_card_query(t).find(qn), len(t), t))
 
-    # Опечатка: один явный лидер без близких конкурентов
-    if best['score'] >= 0.84 and (
-        len(matches) == 1 or best['score'] - matches[1]['score'] >= 0.15
-    ):
-        return 'exact', best['title']
+    if len(substr_hits) >= 2:
+        return 'choices', substr_hits[:12]
+    if len(substr_hits) == 1:
+        return 'exact', substr_hits[0]
 
-    return 'choices', [m['title'] for m in matches]
+    # 3) Опечатки 2–3 буквы (без широкого fuzzy)
+    typos = []
+    seen = set()
+    for title in catalog:
+        dist = _typo_distance(qn, title)
+        if dist is None or dist <= 0:
+            continue
+        key = normalize_card_query(title)
+        if key in seen:
+            continue
+        seen.add(key)
+        typos.append((dist, title))
+    typos.sort(key=lambda x: (x[0], len(x[1]), x[1]))
+
+    if not typos:
+        return 'none', []
+
+    best_d = typos[0][0]
+    same = [t for d, t in typos if d == best_d]
+    if len(same) == 1 and best_d <= 2:
+        return 'exact', same[0]
+    # несколько одинаково близких или правка на 3 буквы — дать выбрать
+    return 'choices', [t for _, t in typos[:8]]
 
 def _pending_choice_key(peer_id, user_id):
     return f"{peer_id}:{user_id or 0}"
@@ -751,7 +837,7 @@ def send_resolved_card(vk_session, peer_id, chosen_command, card_name_ru, card_q
             })
             return False
 
-    alts = fuzzy_find_cards(card_query, limit=4, min_score=0.45)
+    alts = fuzzy_find_cards(card_query, limit=4, min_score=0.70)
     msg = f"Карта «{card_name_ru}» найдена в базе, но изображение недоступно ({full_filename})."
     other = [a['title'] for a in alts if normalize_card_query(a['title']) != card_name_norm]
     if other:
@@ -856,33 +942,73 @@ def resolve_card_meta(card_name_ru):
         print(f"[META ERROR] {card_name_ru}: {e}", flush=True)
     return None
 
+def _download_game_db_image(card_name_ru):
+    """
+    Картинка из berserk/v1/data (герои/карты без wp media или с unnamed-file-*.webp).
+    Возвращает (bytes, element_key) или (None, None).
+    """
+    ent = _lookup_game_card_by_title(card_name_ru)
+    if not ent:
+        # нормализованный ключ: «Кощей  Бессмертный» и т.п.
+        want = normalize_card_query(card_name_ru)
+        if want:
+            try:
+                db = ensure_game_db()
+                for title, candidate in (db.get('by_title') or {}).items():
+                    if normalize_card_query(title) == want:
+                        ent = candidate
+                        break
+            except Exception:
+                ent = None
+    if not ent:
+        return None, None
+    image_url = str(ent.get('image') or '').strip()
+    if not image_url:
+        return None, None
+    img = download_image_url(image_url)
+    if not img:
+        return None, None
+    element_key = _element_from_list(ent.get('elements')) or 'nejtraly'
+    return img, element_key
+
 def download_card_image_fast(card_name_ru):
     key = card_name_ru.strip().lower()
     with CACHE_LOCK:
         if key in CARD_IMAGE_CACHE:
             return CARD_IMAGE_CACHE[key]
+    element_key = None
     meta = resolve_card_meta(card_name_ru)
-    if not meta:
-        return None, None
-    slug, media_id, element_key = meta
-    if not media_id:
-        return None, element_key
-    try:
-        media_res = requests.get(f"https://ep-ccg.ru/wp-json/wp/v2/media/{media_id}",
-                                 params={'_fields': 'source_url'}, headers=BROWSER_HEADERS, timeout=7)
-        if media_res.status_code != 200:
-            return None, element_key
-        image_url = media_res.json().get('source_url')
-        if not image_url:
-            return None, element_key
-        img_res = requests.get(image_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
-        if img_res.status_code == 200:
-            result = (img_res.content, element_key)
-            with CACHE_LOCK:
-                CARD_IMAGE_CACHE[key] = result
-            return result
-    except Exception as e:
-        print(f"[IMG DOWNLOAD ERROR] {card_name_ru}: {e}", flush=True)
+    if meta:
+        slug, media_id, element_key = meta
+        if media_id:
+            try:
+                media_res = requests.get(
+                    f"https://ep-ccg.ru/wp-json/wp/v2/media/{media_id}",
+                    params={'_fields': 'source_url'}, headers=BROWSER_HEADERS, timeout=7,
+                )
+                if media_res.status_code == 200:
+                    image_url = media_res.json().get('source_url')
+                    if image_url:
+                        img_res = requests.get(
+                            image_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10,
+                        )
+                        if img_res.status_code == 200 and img_res.content:
+                            result = (img_res.content, element_key)
+                            with CACHE_LOCK:
+                                CARD_IMAGE_CACHE[key] = result
+                            return result
+            except Exception as e:
+                print(f"[IMG DOWNLOAD ERROR] {card_name_ru}: {e}", flush=True)
+
+    # Fallback: URL из игровой базы (часто у героев без mmf_card / wp_id)
+    img, elem = _download_game_db_image(card_name_ru)
+    if img:
+        element_key = elem or element_key or 'nejtraly'
+        result = (img, element_key)
+        with CACHE_LOCK:
+            CARD_IMAGE_CACHE[key] = result
+        print(f"[IMG GAME DB] «{card_name_ru}»", flush=True)
+        return result
     return None, element_key
 
 # ==================== СТИХИЯ КАРТЫ ====================
