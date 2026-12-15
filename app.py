@@ -61,6 +61,7 @@ CONTEST_FIRST_REWARD = 25       # первому угадавшему
 CONTEST_FOLLOWER_REWARD = 5     # угадавшим в течение 2 минут после первого
 CONTEST_REVEAL_DELAY_SEC = 120  # задержка раскрытия карты после первого ответа
 COMMAND_SCORE = 5               # за полезные команды (!бго, !колода, …)
+COMMAND_SCORE_DAILY_LIMIT = 3   # макс. начислений за команды в сутки на участника
 BASE_CONTEST_REWARD = CONTEST_FIRST_REWARD  # совместимость со старым полем reward
 HINT_INTERVAL_SEC = 1800  # подсказки каждые 30 минут
 # Доля стороны карты / сила blur: старт и первые 2 подсказки слабые, дальше легче
@@ -2485,13 +2486,33 @@ def add_score(chat_id, user_id, user_name, points):
     save_contests()
 
 def maybe_award_command_score(vk_session, peer_id, user_id):
-    """+5 за полезные команды в чатах конкурса."""
+    """+5 за полезные команды в чатах конкурса (не больше 3 начислений в сутки)."""
     if peer_id not in CONTEST_CHATS:
-        return
+        return False
     if not user_id or user_id <= 0:
-        return
+        return False
+
+    chat_id_str = str(peer_id)
+    user_id_str = str(user_id)
+    check_monthly_reset(chat_id_str)
     user_name = get_user_name(vk_session, user_id)
-    add_score(peer_id, user_id, user_name, COMMAND_SCORE)
+    if user_id_str not in CHAT_SCORES[chat_id_str] or not isinstance(CHAT_SCORES[chat_id_str][user_id_str], dict):
+        CHAT_SCORES[chat_id_str][user_id_str] = {'name': user_name, 'score': 0}
+
+    entry = CHAT_SCORES[chat_id_str][user_id_str]
+    today = moscow_now().strftime('%Y-%m-%d')
+    if entry.get('cmd_score_day') != today:
+        entry['cmd_score_day'] = today
+        entry['cmd_score_count'] = 0
+    used = int(entry.get('cmd_score_count') or 0)
+    if used >= COMMAND_SCORE_DAILY_LIMIT:
+        return False
+
+    entry['name'] = user_name
+    entry['score'] = int(entry.get('score') or 0) + COMMAND_SCORE
+    entry['cmd_score_count'] = used + 1
+    save_contests()
+    return True
 
 def fetch_users_names(vk_session, user_ids):
     if not user_ids:
@@ -2539,7 +2560,8 @@ def show_top(vk_session, peer_id):
                 "📊 Рейтинг чата пуст.\n"
                 f"«Угадай карту»: +{CONTEST_FIRST_REWARD} первому, "
                 f"+{CONTEST_FOLLOWER_REWARD} за 2 минуты после него.\n"
-                f"Полезные команды (!бго, !колода, !промокоды…): +{COMMAND_SCORE}."
+                f"Полезные команды (!бго, !колода, !промокоды…): +{COMMAND_SCORE}, "
+                f"до {COMMAND_SCORE_DAILY_LIMIT} раз в сутки."
             ),
             'random_id': rnd_id()
         })
@@ -2554,7 +2576,7 @@ def show_top(vk_session, peer_id):
     lines.append(f"\nВсего игроков: {len(entries)}")
     lines.append(
         f"\nКак копить: угадай карту (+{CONTEST_FIRST_REWARD}/+{CONTEST_FOLLOWER_REWARD}), "
-        f"команды боту (+{COMMAND_SCORE})."
+        f"команды боту (+{COMMAND_SCORE}, до {COMMAND_SCORE_DAILY_LIMIT}/сутки)."
     )
     lines.append("📅 Сброс рейтинга — 1-го числа каждого месяца")
     vk_session.method('messages.send', {'peer_id': peer_id, 'message': "\n".join(lines), 'random_id': rnd_id()})
