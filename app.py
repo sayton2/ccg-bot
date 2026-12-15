@@ -57,12 +57,20 @@ GIST_DEBOUNCE_SEC = 2.5
 GIST_HTTP_TIMEOUT = 8
 
 CLUE_TYPES = ["blur", "text", "fragment"]
-BASE_CONTEST_REWARD = 10
-HINT_INTERVAL_SEC = 3600
-# Доля стороны карты для кропа: старт → почасовые подсказки
-BLUR_CROP_RATIOS = [0.22, 0.34, 0.48, 0.62, 0.78]
-FRAGMENT_CROP_RATIOS = [0.20, 0.32, 0.45, 0.60, 0.75]
-TEXT_REVEAL_RATIOS = [0.22, 0.40, 0.58, 0.75, 0.92]
+CONTEST_FIRST_REWARD = 25       # первому угадавшему
+CONTEST_FOLLOWER_REWARD = 5     # угадавшим в течение 2 минут после первого
+CONTEST_REVEAL_DELAY_SEC = 120  # задержка раскрытия карты после первого ответа
+COMMAND_SCORE = 5               # за полезные команды (!бго, !колода, …)
+BASE_CONTEST_REWARD = CONTEST_FIRST_REWARD  # совместимость со старым полем reward
+HINT_INTERVAL_SEC = 1800  # подсказки каждые 30 минут
+# Доля стороны карты / сила blur: старт и первые 2 подсказки слабые, дальше легче
+BLUR_CROP_RATIOS = [0.12, 0.15, 0.22, 0.34, 0.48, 0.62, 0.75]
+FRAGMENT_CROP_RATIOS = [0.11, 0.14, 0.20, 0.32, 0.45, 0.58, 0.72]
+TEXT_REVEAL_RATIOS = [0.08, 0.14, 0.28, 0.45, 0.62, 0.78, 0.92]
+# Радиус GaussianBlur по уровню подсказки (сильнее на старте)
+BLUR_RADII = [30, 26, 20, 14, 10, 7, 4]
+# До какого hint_level в text-режиме скрывать стоимость/стихию/тип (0 и 1 = старт + 1-я подсказка)
+TEXT_META_FROM_LEVEL = 2
 
 ELEMENT_NAMES_RU = {
     'les': 'Лес', 'stepi': 'Степи', 'gory': 'Горы',
@@ -755,7 +763,7 @@ def send_resolved_card(vk_session, peer_id, chosen_command, card_name_ru, card_q
 def try_handle_card_choice_reply(vk_session, peer_id, user_id, text_clean):
     """
     Если пользователь ответил числом 1..N на список вариантов — отправить карту.
-    Возвращает True, если сообщение обработано.
+    Возвращает: False | 'handled' | 'sent' (карта успешно отправлена).
     """
     if not re.fullmatch(r'[1-9]', (text_clean or '').strip()):
         return False
@@ -770,13 +778,13 @@ def try_handle_card_choice_reply(vk_session, peer_id, user_id, text_clean):
             'message': f"Выберите номер от 1 до {len(titles)}.",
             'random_id': rnd_id(),
         })
-        return True
+        return 'handled'
     title = titles[idx]
     command = pending.get('command') or "!бго"
     query = pending.get('query') or title
     clear_pending_card_choice(peer_id, user_id)
-    send_resolved_card(vk_session, peer_id, command, title, card_query=query)
-    return True
+    ok = send_resolved_card(vk_session, peer_id, command, title, card_query=query)
+    return 'sent' if ok else 'handled'
 
 # ==================== API-ПОИСК КАРТЫ ====================
 
@@ -1446,7 +1454,7 @@ def fetch_public_decks(force=False):
     return list(items)
 
 def find_best_public_deck(hero_query):
-    """Фильтр по герою, сортировка: лайки ↓, дата обновления ↓; предпочтение колод с game_code."""
+    """Фильтр по герою; лучшая колода: winrate ↓, число игр ↓; предпочтение с game_code."""
     q = (hero_query or '').strip().lower()
     if not q:
         return None
@@ -1460,7 +1468,6 @@ def find_best_public_deck(hero_query):
         if q in hero_title.lower() or hero_title.lower() in q or q == hero_title.lower():
             matched.append(d)
     if not matched:
-        # мягкий поиск по вхождению
         matched = [
             d for d in decks
             if q in str(((d.get('deck_json') or {}).get('heroTitle') or '')).lower()
@@ -1469,10 +1476,15 @@ def find_best_public_deck(hero_query):
         return None
 
     def sort_key(d):
+        has_code = 1 if str(d.get('game_code') or '').strip() else 0
+        try:
+            wr = float(d.get('winrate')) if d.get('winrate') is not None else -1.0
+        except Exception:
+            wr = -1.0
+        games = int(d.get('total_games') or 0)
         likes = int(d.get('likes') or 0)
         updated = int(d.get('updated_at') or 0)
-        has_code = 1 if str(d.get('game_code') or '').strip() else 0
-        return (has_code, likes, updated)
+        return (has_code, wr, games, likes, updated)
 
     matched.sort(key=sort_key, reverse=True)
     return matched[0]
@@ -1530,11 +1542,18 @@ def format_deck_caption(deck_obj, game_code=''):
     link = DECK_VIEW_URL.format(deck_id) if deck_id else "https://ep-ccg.ru/publichnye-kolody/"
     hero = str(((deck_obj.get('deck_json') or {}).get('heroTitle')) or '').strip()
     likes = int(deck_obj.get('likes') or 0)
+    games = int(deck_obj.get('total_games') or 0)
+    try:
+        wr = deck_obj.get('winrate')
+        wr_s = f"{float(wr):.0f}%" if wr is not None and wr != '' else "—"
+    except Exception:
+        wr_s = "—"
     lines = [
         f"🃏 {name}",
         f"🐉 Герой: {hero}" if hero else None,
         f"👤 Автор: {author}{pro_mark}",
-        f"❤️ Лайков: {likes}",
+        f"📈 Винрейт: {wr_s} · Игр: {games}",
+        f"❤️ Лайков: {likes}" if likes else None,
         f"🔗 {link}",
     ]
     code = (game_code or deck_obj.get('game_code') or '').strip()
@@ -1674,10 +1693,14 @@ def _lookup_game_card_by_title(card_name):
     except Exception:
         return {}
 
-def make_contest_crop(img_bytes, clue_type, center_rel=None, size_ratio=0.22):
+def _contest_blur_radius(hint_level=0):
+    idx = min(max(int(hint_level), 0), len(BLUR_RADII) - 1)
+    return BLUR_RADII[idx]
+
+def make_contest_crop(img_bytes, clue_type, center_rel=None, size_ratio=0.12, blur_radius=None):
     """
     Кроп фрагмента карты.
-    size_ratio — доля min(w,h), старт ~20-25%.
+    size_ratio — доля min(w,h); на старте ~11–12%.
     center_rel — (cx, cy) в долях [0..1]; если None, выбирается случайно и возвращается.
     """
     try:
@@ -1688,7 +1711,8 @@ def make_contest_crop(img_bytes, clue_type, center_rel=None, size_ratio=0.22):
         zw, zh = max(1, int(base.width * 2.5)), max(1, int(base.height * 2.5))
         img = base.resize((zw, zh), Image.Resampling.BILINEAR)
         if clue_type == "blur":
-            img = img.filter(ImageFilter.GaussianBlur(radius=18))
+            radius = 30 if blur_radius is None else float(blur_radius)
+            img = img.filter(ImageFilter.GaussianBlur(radius=max(1.0, radius)))
 
         crop_size = max(24, int(min(zw, zh) * float(size_ratio)))
         crop_size = min(crop_size, zw, zh)
@@ -1720,15 +1744,18 @@ def make_contest_crop(img_bytes, clue_type, center_rel=None, size_ratio=0.22):
         print(f"[CONTEST CROP ERROR] {e}", flush=True)
         return None, center_rel
 
-def make_blur_crop(img_bytes, center_rel=None, size_ratio=0.22):
-    return make_contest_crop(img_bytes, "blur", center_rel=center_rel, size_ratio=size_ratio)
+def make_blur_crop(img_bytes, center_rel=None, size_ratio=0.12, blur_radius=30):
+    return make_contest_crop(
+        img_bytes, "blur", center_rel=center_rel, size_ratio=size_ratio, blur_radius=blur_radius,
+    )
 
-def make_fragment_crop(img_bytes, center_rel=None, size_ratio=0.20):
+def make_fragment_crop(img_bytes, center_rel=None, size_ratio=0.11):
     return make_contest_crop(img_bytes, "fragment", center_rel=center_rel, size_ratio=size_ratio)
 
-def mask_ability_text(card_text, card_name, reveal_ratio=0.22):
+def mask_ability_text(card_text, card_name, reveal_ratio=0.08):
     """Урезанный текст способности без имени карты."""
-    text = re.sub(r'\s+', ' ', (card_text or '').strip())
+    text = re.sub(r'<[^>]+>', '', card_text or '')
+    text = re.sub(r'\s+', ' ', text.strip())
     if not text:
         return "███"
     if card_name:
@@ -1739,13 +1766,14 @@ def mask_ability_text(card_text, card_name, reveal_ratio=0.22):
     words = text.split()
     if not words:
         return "███"
-    keep = max(2, int(len(words) * float(reveal_ratio)))
+    # На слабых уровнях показываем минимум слов
+    keep = max(1, int(len(words) * float(reveal_ratio)))
     keep = min(keep, len(words))
     shown = []
     for i, w in enumerate(words[:keep]):
         if len(w) <= 3 or w in ('???', '—', '-'):
             shown.append(w)
-        elif i % 3 == 2:
+        elif i % 2 == 1:
             shown.append(w[0] + '█' * max(1, len(w) - 1))
         else:
             shown.append(w)
@@ -1755,26 +1783,35 @@ def mask_ability_text(card_text, card_name, reveal_ratio=0.22):
 def build_text_clue_message(state, hint_level=0, is_hourly=False):
     ratios = TEXT_REVEAL_RATIOS
     reveal = ratios[min(hint_level, len(ratios) - 1)]
-    element = ELEMENT_NAMES_RU.get(state.get('element'), state.get('element') or '—')
-    card_type = TYPE_NAMES_RU.get(state.get('card_type'), state.get('card_type') or '—')
-    cost = state.get('cost')
-    cost_s = str(cost) if cost is not None and cost != '' else '?'
     ability = mask_ability_text(state.get('card_text'), state.get('card_name'), reveal)
-    reward = int(state.get('reward') or BASE_CONTEST_REWARD)
+    reward = int(state.get('reward') or CONTEST_FIRST_REWARD)
     header = "💡 Подсказка!" if is_hourly else "🎯 Угадай карту по описанию!"
     reward_line = (
-        f"Награда удвоена: +{reward} баллов."
+        f"Награда первому сейчас: +{reward}. Затем +{CONTEST_FOLLOWER_REWARD} в течение 2 минут."
         if is_hourly else
-        f"Первый правильный ответ — +{reward} баллов. Ответ будет раскрыт в 23:55."
+        f"Первый — +{reward}, ещё +{CONTEST_FOLLOWER_REWARD} всем, кто угадает в следующие 2 минуты. "
+        f"Карта раскроется через 2 минуты после первого ответа (или в 23:55)."
     )
-    return (
-        f"{header}\n\n"
-        f"💰 Стоимость: {cost_s}\n"
-        f"🌀 Стихия: {element}\n"
-        f"🏷 Тип: {card_type}\n"
-        f"📜 Способность:\n«{ability}»\n\n"
-        f"{reward_line}"
-    )
+    lines = [header, ""]
+    # Метаданные (стоимость/стихия/тип) — только со 2-й подсказки
+    if int(hint_level) >= TEXT_META_FROM_LEVEL:
+        element = ELEMENT_NAMES_RU.get(state.get('element'), state.get('element') or '—')
+        card_type = TYPE_NAMES_RU.get(state.get('card_type'), state.get('card_type') or '—')
+        cost = state.get('cost')
+        cost_s = str(cost) if cost is not None and cost != '' else '?'
+        lines.extend([
+            f"💰 Стоимость: {cost_s}",
+            f"🌀 Стихия: {element}",
+            f"🏷 Тип: {card_type}",
+        ])
+    else:
+        lines.append("🔒 Стоимость, стихия и тип откроются позже.")
+    lines.extend([
+        f"📜 Способность:\n«{ability}»",
+        "",
+        reward_line,
+    ])
+    return "\n".join(lines)
 
 def _contest_crop_ratio(clue_type, hint_level):
     table = BLUR_CROP_RATIOS if clue_type == "blur" else FRAGMENT_CROP_RATIOS
@@ -1794,19 +1831,12 @@ def fetch_contest_image(state):
         return download_card_image(name, prefix="bgo-")
     return None
 
-def start_contest(vk_session):
-    global CONTEST_STATE, CLUE_INDEX
-    if not CONTEST_CHATS:
-        print("[CONTEST] Белый список пуст — конкурс не запущен", flush=True)
-        return
-    card = get_random_card()
-    if not card:
-        print("[CONTEST] Не удалось получить карту", flush=True)
-        return
+def _prepare_contest_round(card, clue_type):
+    """Собирает state + img_bytes для одной карты конкурса."""
     card_name = card.get('title', {}).get('rendered', '').strip()
     card_slug = card.get('slug', '')
     if not card_name:
-        return
+        return None, None
     element_key = 'nejtraly'
     for cls in card.get('class_list', []):
         m = re.match(r'mmf_element-(\w+)', cls)
@@ -1819,8 +1849,10 @@ def start_contest(vk_session):
     media_id = card.get('featured_media')
     if media_id:
         try:
-            media_res = requests.get(f"https://ep-ccg.ru/wp-json/wp/v2/media/{media_id}",
-                                     params={'_fields': 'source_url'}, headers=BROWSER_HEADERS, timeout=7)
+            media_res = requests.get(
+                f"https://ep-ccg.ru/wp-json/wp/v2/media/{media_id}",
+                params={'_fields': 'source_url'}, headers=BROWSER_HEADERS, timeout=7,
+            )
             if media_res.status_code == 200:
                 image_url = media_res.json().get('source_url')
                 if image_url:
@@ -1844,19 +1876,16 @@ def start_contest(vk_session):
         image_url = game_card.get('image') or image_url
         img_bytes = download_image_url(image_url)
 
-    idx = CLUE_INDEX.get('index', 0) % len(CLUE_TYPES)
-    clue_type = CLUE_TYPES[idx]
-    CLUE_INDEX['index'] = (idx + 1) % len(CLUE_TYPES)
-    save_json(CLUE_INDEX_FILE, CLUE_INDEX)
-    print(f"[CONTEST] Тип подсказки сегодня: {clue_type} (карта: «{card_name}»)", flush=True)
-
     started = moscow_now().isoformat()
     center_rel = None
     if clue_type in ("blur", "fragment") and img_bytes:
         ratio0 = _contest_crop_ratio(clue_type, 0)
-        _, center_rel = make_contest_crop(img_bytes, clue_type, center_rel=None, size_ratio=ratio0)
+        blur0 = _contest_blur_radius(0) if clue_type == "blur" else None
+        _, center_rel = make_contest_crop(
+            img_bytes, clue_type, center_rel=None, size_ratio=ratio0, blur_radius=blur0,
+        )
 
-    base_state = {
+    state = {
         'card_name': card_name,
         'card_slug': card_slug,
         'element': element_key,
@@ -1869,30 +1898,77 @@ def start_contest(vk_session):
         'guessed': False,
         'revealed': False,
         'clue_type': clue_type,
-        'reward': BASE_CONTEST_REWARD,
+        'reward': CONTEST_FIRST_REWARD,
         'hint_level': 0,
         'crop_cx': (center_rel[0] if center_rel else None),
         'crop_cy': (center_rel[1] if center_rel else None),
+        'winners': [],
+        'first_guess_at': None,
+        'first_guesser_id': None,
+        'first_guesser_name': None,
     }
+    return state, img_bytes
 
-    new_state = {str(chat_id): dict(base_state) for chat_id in CONTEST_CHATS}
-    CONTEST_STATE = new_state
-    save_contests()
+def start_contest(vk_session):
+    """Запускает викторину: в каждом чате — своя случайная карта."""
+    global CONTEST_STATE, CLUE_INDEX
+    if not CONTEST_CHATS:
+        print("[CONTEST] Белый список пуст — конкурс не запущен", flush=True)
+        return
 
+    new_state = {}
+    used_names = set()
     for chat_id in CONTEST_CHATS:
+        card = None
+        card_name = ''
+        for _ in range(10):
+            candidate = get_random_card()
+            if not candidate:
+                break
+            name = (candidate.get('title', {}) or {}).get('rendered', '').strip()
+            if name and name.lower() not in used_names:
+                card = candidate
+                card_name = name
+                break
+        if not card:
+            card = get_random_card()
+            card_name = ((card or {}).get('title', {}) or {}).get('rendered', '').strip() if card else ''
+        if not card or not card_name:
+            print(f"[CONTEST] Не удалось получить карту для chat={chat_id}", flush=True)
+            continue
+
+        used_names.add(card_name.lower())
+        idx = CLUE_INDEX.get('index', 0) % len(CLUE_TYPES)
+        clue_type = CLUE_TYPES[idx]
+        CLUE_INDEX['index'] = (idx + 1) % len(CLUE_TYPES)
+
+        state, img_bytes = _prepare_contest_round(card, clue_type)
+        if not state:
+            continue
+        new_state[str(chat_id)] = state
+        print(
+            f"[CONTEST] chat={chat_id} clue={clue_type} карта=«{card_name}»",
+            flush=True,
+        )
         try:
-            send_contest_clue(vk_session, chat_id, CONTEST_STATE[str(chat_id)], img_bytes)
+            send_contest_clue(vk_session, chat_id, state, img_bytes)
         except Exception as e:
             print(f"[CONTEST SEND ERROR] chat={chat_id}: {e}", flush=True)
 
+    save_json(CLUE_INDEX_FILE, CLUE_INDEX)
+    CONTEST_STATE = new_state
+    save_contests()
+    if not new_state:
+        print("[CONTEST] Не удалось запустить ни в одном чате", flush=True)
+
 def send_contest_clue(vk_session, chat_id, state, img_bytes=None, is_hourly=False):
     clue_type = state.get('clue_type') or 'text'
-    reward = int(state.get('reward') or BASE_CONTEST_REWARD)
+    reward = int(state.get('reward') or CONTEST_FIRST_REWARD)
     hint_level = int(state.get('hint_level') or 0)
     reward_line = (
-        f"Награда удвоена: +{reward} баллов."
+        f"Награда первому сейчас: +{reward}. Затем +{CONTEST_FOLLOWER_REWARD} в течение 2 минут."
         if is_hourly else
-        f"Первый правильный ответ — +{reward} баллов. Ответ будет раскрыт в 23:55."
+        f"Первый — +{reward}, ещё +{CONTEST_FOLLOWER_REWARD} всем, кто угадает в следующие 2 минуты."
     )
 
     if clue_type == "text" or not img_bytes:
@@ -1906,7 +1982,10 @@ def send_contest_clue(vk_session, chat_id, state, img_bytes=None, is_hourly=Fals
     if state.get('crop_cx') is not None and state.get('crop_cy') is not None:
         center = (float(state['crop_cx']), float(state['crop_cy']))
     ratio = _contest_crop_ratio(clue_type, hint_level)
-    crop, center = make_contest_crop(img_bytes, clue_type, center_rel=center, size_ratio=ratio)
+    blur_r = _contest_blur_radius(hint_level) if clue_type == "blur" else None
+    crop, center = make_contest_crop(
+        img_bytes, clue_type, center_rel=center, size_ratio=ratio, blur_radius=blur_r,
+    )
     if center:
         state['crop_cx'], state['crop_cy'] = center[0], center[1]
     if not crop:
@@ -1917,18 +1996,18 @@ def send_contest_clue(vk_session, chat_id, state, img_bytes=None, is_hourly=Fals
         return
 
     if clue_type == "blur":
-        lead = "💡 Подсказка: более крупный размытый фрагмент!" if is_hourly else "🎯 Угадай карту!"
+        lead = "💡 Подсказка: чуть менее размытый / крупнее фрагмент!" if is_hourly else "🎯 Угадай карту!"
         body = (
-            "На картинке — размытый фрагмент арта (увеличен)."
+            "На картинке — размытый фрагмент арта (подсказка)."
             if is_hourly else
-            "На картинке — сильно размытый фрагмент арта (~1/4 карты)."
+            "На картинке — сильно размытый мелкий фрагмент арта."
         )
     else:
         lead = "💡 Подсказка: более крупный ч/б фрагмент!" if is_hourly else "🎯 Угадай карту!"
         body = (
             "На картинке — увеличенный чёрно-белый фрагмент арта."
             if is_hourly else
-            "На картинке — мелкий чёрно-белый фрагмент арта."
+            "На картинке — очень мелкий чёрно-белый фрагмент арта."
         )
     attachment = upload_and_get_attachment(vk_session, crop, 'clue.jpg', chat_id)
     vk_session.method('messages.send', {
@@ -1941,33 +2020,105 @@ def send_contest_clue(vk_session, chat_id, state, img_bytes=None, is_hourly=Fals
 def normalize_text(text):
     return re.sub(r'\s+', ' ', text.strip().lower())
 
+def _contest_winners(state):
+    winners = state.get('winners')
+    if not isinstance(winners, list):
+        winners = []
+        state['winners'] = winners
+    return winners
+
+def _user_already_won(state, user_id):
+    uid = str(user_id)
+    return any(str(w.get('user_id')) == uid for w in _contest_winners(state))
+
+def reveal_contest_answer(vk_session, chat_id, state, reason='delay'):
+    """Публикует название и арт карты после окна догоняющих / в 23:55."""
+    if state.get('revealed'):
+        return
+    state['revealed'] = True
+    card_name = state.get('card_name') or '???'
+    winners = _contest_winners(state)
+    if winners:
+        lines = [f"🃏 Это «{card_name}»!", ""]
+        for i, w in enumerate(winners, 1):
+            mark = "🥇" if i == 1 else "•"
+            lines.append(f"{mark} {w.get('name', '???')} — +{w.get('reward', 0)}")
+        if reason == 'timeout' and len(winners) == 1:
+            lines.append("\n⏰ Окно на +5 закрыто (конец дня).")
+        msg = "\n".join(lines)
+    else:
+        msg = f"⏰ Время вышло! Никто не угадал.\nЭто была карта «{card_name}»."
+    try:
+        vk_session.method('messages.send', {
+            'peer_id': chat_id, 'message': msg, 'random_id': rnd_id()
+        })
+        img, _ = download_card_image_fast(card_name)
+        if img:
+            card_jpeg = prepare_card_square_jpeg(img)
+            attachment = upload_and_get_attachment(vk_session, card_jpeg, 'card.jpg', chat_id)
+            vk_session.method('messages.send', {
+                'peer_id': chat_id, 'message': card_name,
+                'attachment': attachment, 'random_id': rnd_id()
+            })
+    except Exception as e:
+        print(f"[CONTEST REVEAL ERROR] chat={chat_id}: {e}", flush=True)
+
 def check_contest_answer(vk_session, peer_id, user_id, user_name, text):
     state = CONTEST_STATE.get(str(peer_id))
-    if not state or state.get('guessed') or state.get('revealed'):
+    if not state or state.get('revealed'):
         return False
-    if normalize_text(text) == normalize_text(state['card_name']):
+    if normalize_text(text) != normalize_text(state.get('card_name') or ''):
+        return False
+    if _user_already_won(state, user_id):
+        return False
+
+    now = moscow_now()
+    winners = _contest_winners(state)
+
+    # Первый угадавший: +25 (или удвоенная награда), карта ещё 2 минуты скрыта
+    if not state.get('guessed'):
+        reward = int(state.get('reward') or CONTEST_FIRST_REWARD)
         state['guessed'] = True
-        reward = int(state.get('reward') or BASE_CONTEST_REWARD)
+        state['first_guess_at'] = now.isoformat()
+        state['first_guesser_id'] = user_id
+        state['first_guesser_name'] = user_name
+        winners.append({
+            'user_id': user_id, 'name': user_name, 'reward': reward, 'place': 1,
+        })
         save_contests()
         add_score(peer_id, user_id, user_name, reward)
+        delay_min = max(1, CONTEST_REVEAL_DELAY_SEC // 60)
         vk_session.method('messages.send', {
             'peer_id': peer_id,
-            'message': f"🎉 {user_name} угадал(а)! Это «{state['card_name']}».\n+{reward} баллов в рейтинг!",
-            'random_id': rnd_id()
+            'message': (
+                f"🎉 {user_name} угадал(а) первым(ой)! +{reward} баллов.\n"
+                f"У остальных есть {delay_min} мин., чтобы тоже написать название — "
+                f"+{CONTEST_FOLLOWER_REWARD} каждому.\n"
+                f"Карту покажем через {delay_min} мин."
+            ),
+            'random_id': rnd_id(),
         })
-        try:
-            img, _ = download_card_image_fast(state['card_name'])
-            if img:
-                card_jpeg = prepare_card_square_jpeg(img)
-                attachment = upload_and_get_attachment(vk_session, card_jpeg, 'card.jpg', peer_id)
-                vk_session.method('messages.send', {
-                    'peer_id': peer_id, 'message': state['card_name'],
-                    'attachment': attachment, 'random_id': rnd_id()
-                })
-        except Exception:
-            pass
         return True
-    return False
+
+    # Догоняющие в окне CONTEST_REVEAL_DELAY_SEC после первого
+    first_at = _parse_iso(state.get('first_guess_at'))
+    if not first_at:
+        return False
+    if (now - first_at).total_seconds() > CONTEST_REVEAL_DELAY_SEC:
+        return False
+
+    reward = CONTEST_FOLLOWER_REWARD
+    winners.append({
+        'user_id': user_id, 'name': user_name, 'reward': reward, 'place': len(winners) + 1,
+    })
+    save_contests()
+    add_score(peer_id, user_id, user_name, reward)
+    vk_session.method('messages.send', {
+        'peer_id': peer_id,
+        'message': f"✅ {user_name} тоже угадал(а)! +{reward} баллов.",
+        'random_id': rnd_id(),
+    })
+    return True
 
 def _parse_iso(ts):
     if not ts:
@@ -1977,8 +2128,27 @@ def _parse_iso(ts):
     except Exception:
         return None
 
+def process_delayed_contest_reveals(vk_session):
+    """Через 2 минуты после первого правильного ответа — показать карту."""
+    now = moscow_now()
+    changed = False
+    for chat_id_str, state in list(CONTEST_STATE.items()):
+        if not state or state.get('revealed') or not state.get('guessed'):
+            continue
+        first_at = _parse_iso(state.get('first_guess_at'))
+        if not first_at:
+            continue
+        if (now - first_at).total_seconds() < CONTEST_REVEAL_DELAY_SEC:
+            continue
+        chat_id = int(chat_id_str)
+        reveal_contest_answer(vk_session, chat_id, state, reason='delay')
+        changed = True
+        print(f"[CONTEST REVEAL] chat={chat_id} карта=«{state.get('card_name')}»", flush=True)
+    if changed:
+        save_contests()
+
 def process_hourly_contest_hints(vk_session):
-    """Раз в час без ответа: x2 награда + новая подсказка (больший кроп / больше текста)."""
+    """Каждые 30 мин без ответа: новая подсказка; x2 награды раз в час (каждая 2-я)."""
     now = moscow_now()
     changed = False
     for chat_id_str, state in list(CONTEST_STATE.items()):
@@ -1991,8 +2161,10 @@ def process_hourly_contest_hints(vk_session):
         if elapsed < HINT_INTERVAL_SEC:
             continue
 
-        state['reward'] = int(state.get('reward') or BASE_CONTEST_REWARD) * 2
         state['hint_level'] = int(state.get('hint_level') or 0) + 1
+        # Удвоение раз в ~час, чтобы при шаге 30 мин награда не раздувалась
+        if state['hint_level'] % 2 == 0:
+            state['reward'] = int(state.get('reward') or CONTEST_FIRST_REWARD) * 2
         state['last_hint_at'] = now.isoformat()
         changed = True
         chat_id = int(chat_id_str)
@@ -2013,29 +2185,14 @@ def process_hourly_contest_hints(vk_session):
         save_contests()
 
 def end_contest_timeout(vk_session):
-    global CONTEST_STATE
+    """23:55 — раскрыть всё, что ещё не раскрыто (с победителями или без)."""
     changed = False
     for chat_id_str, state in CONTEST_STATE.items():
-        if not state.get('guessed') and not state.get('revealed'):
-            chat_id = int(chat_id_str)
-            state['revealed'] = True
-            changed = True
-            try:
-                vk_session.method('messages.send', {
-                    'peer_id': chat_id,
-                    'message': f"⏰ Время вышло! Никто не угадал.\nЭто была карта «{state['card_name']}».",
-                    'random_id': rnd_id()
-                })
-                img, _ = download_card_image_fast(state['card_name'])
-                if img:
-                    card_jpeg = prepare_card_square_jpeg(img)
-                    attachment = upload_and_get_attachment(vk_session, card_jpeg, 'card.jpg', chat_id)
-                    vk_session.method('messages.send', {
-                        'peer_id': chat_id, 'message': state['card_name'],
-                        'attachment': attachment, 'random_id': rnd_id()
-                    })
-            except Exception as e:
-                print(f"[CONTEST TIMEOUT ERROR] chat={chat_id}: {e}", flush=True)
+        if state.get('revealed'):
+            continue
+        chat_id = int(chat_id_str)
+        reveal_contest_answer(vk_session, chat_id, state, reason='timeout')
+        changed = True
     if changed:
         save_contests()
         print("[CONTEST] Тайм-аут: ответы раскрыты", flush=True)
@@ -2327,6 +2484,15 @@ def add_score(chat_id, user_id, user_name, points):
     CHAT_SCORES[chat_id_str][user_id_str]['score'] += points
     save_contests()
 
+def maybe_award_command_score(vk_session, peer_id, user_id):
+    """+5 за полезные команды в чатах конкурса."""
+    if peer_id not in CONTEST_CHATS:
+        return
+    if not user_id or user_id <= 0:
+        return
+    user_name = get_user_name(vk_session, user_id)
+    add_score(peer_id, user_id, user_name, COMMAND_SCORE)
+
 def fetch_users_names(vk_session, user_ids):
     if not user_ids:
         return {}
@@ -2369,7 +2535,12 @@ def show_top(vk_session, peer_id):
     if not entries:
         vk_session.method('messages.send', {
             'peer_id': peer_id,
-            'message': "📊 Рейтинг чата пуст.\nПишите сообщения (+1 балл) и угадывайте карты (+10 баллов)!",
+            'message': (
+                "📊 Рейтинг чата пуст.\n"
+                f"«Угадай карту»: +{CONTEST_FIRST_REWARD} первому, "
+                f"+{CONTEST_FOLLOWER_REWARD} за 2 минуты после него.\n"
+                f"Полезные команды (!бго, !колода, !промокоды…): +{COMMAND_SCORE}."
+            ),
             'random_id': rnd_id()
         })
         return
@@ -2381,7 +2552,11 @@ def show_top(vk_session, peer_id):
         score = data.get('score', 0)
         lines.append(f"{medal} {name} — {score} баллов")
     lines.append(f"\nВсего игроков: {len(entries)}")
-    lines.append(f"\n📅 Сброс рейтинга — 1-го числа каждого месяца")
+    lines.append(
+        f"\nКак копить: угадай карту (+{CONTEST_FIRST_REWARD}/+{CONTEST_FOLLOWER_REWARD}), "
+        f"команды боту (+{COMMAND_SCORE})."
+    )
+    lines.append("📅 Сброс рейтинга — 1-го числа каждого месяца")
     vk_session.method('messages.send', {'peer_id': peer_id, 'message': "\n".join(lines), 'random_id': rnd_id()})
 
 # ==================== ПЛАНИРОВЩИКИ ====================
@@ -2404,9 +2579,10 @@ def contest_scheduler(vk_session):
                 last_end = today
                 end_contest_timeout(vk_session)
 
-            # Раз в минуту: почасовые подсказки и проверка смены месяца
+            # Раз в минуту: отложенное раскрытие, подсказки, смена месяца
             if last_hint_tick != minute_key:
                 last_hint_tick = minute_key
+                process_delayed_contest_reveals(vk_session)
                 process_hourly_contest_hints(vk_session)
                 process_monthly_score_reset(vk_session)
         except Exception as e:
@@ -2489,7 +2665,10 @@ def handle_message(vk_session, message_obj):
         return
 
     # Ответ номером на список карт после !бго / !бк
-    if try_handle_card_choice_reply(vk_session, peer_id, user_id, text_clean):
+    choice_result = try_handle_card_choice_reply(vk_session, peer_id, user_id, text_clean)
+    if choice_result:
+        if choice_result == 'sent':
+            maybe_award_command_score(vk_session, peer_id, user_id)
         return
 
     if text_lower == "!инфо" or text_lower.startswith("!инфо ") or text_lower.startswith("!инфо+") or text_lower.startswith("!инфо-"):
@@ -2498,6 +2677,7 @@ def handle_message(vk_session, message_obj):
         if text_lower.startswith("!инфо+") or text_lower.startswith("!инфо-"):
             cmd = "!инфо " + text_clean[len("!инфо"):].lstrip()
         handle_info_command(vk_session, peer_id, user_id, cmd)
+        maybe_award_command_score(vk_session, peer_id, user_id)
         return
 
     if (
@@ -2517,19 +2697,20 @@ def handle_message(vk_session, message_obj):
             if text_lower.startswith("!промо+") or text_lower.startswith("!промо-"):
                 cmd = "!промо " + text_clean[len("!промо"):].lstrip()
         handle_promo_command(vk_session, peer_id, user_id, cmd, prefix)
+        maybe_award_command_score(vk_session, peer_id, user_id)
         return
 
-    in_contest = peer_id in CONTEST_CHATS
-    if in_contest and user_id and user_id > 0:
+    # Викторина: без баллов за обычные сообщения
+    if peer_id in CONTEST_CHATS and user_id and user_id > 0:
         user_name = get_user_name(vk_session, user_id)
-        add_score(peer_id, user_id, user_name, 1)
-        check_contest_answer(vk_session, peer_id, user_id, user_name, raw_text)
+        if check_contest_answer(vk_session, peer_id, user_id, user_name, text_clean):
+            return
 
     if text_lower in ("!топ", "!top"):
         show_top(vk_session, peer_id)
         return
 
-    # !колода <Герой> — лучшая публичная колода с ep-ccg.ru
+    # !колода <Герой> — колода с лучшим винрейтом / числом игр
     if text_lower.startswith("!колода"):
         hero_query = text_clean[len("!колода"):].strip()
         if not hero_query:
@@ -2542,7 +2723,7 @@ def handle_message(vk_session, message_obj):
         try:
             vk_session.method('messages.send', {
                 'peer_id': peer_id,
-                'message': f"🔎 Ищу лучшую публичную колоду героя «{hero_query}»…",
+                'message': f"🔎 Ищу колоду «{hero_query}» с лучшим винрейтом…",
                 'random_id': rnd_id(),
             })
             best = find_best_public_deck(hero_query)
@@ -2563,6 +2744,7 @@ def handle_message(vk_session, message_obj):
                 img_bytes = build_deck_image(hero_name, total, 60, rows)
             caption = format_deck_caption(best, game_code)
             send_deck_image(vk_session, peer_id, img_bytes, caption)
+            maybe_award_command_score(vk_session, peer_id, user_id)
         except Exception as e:
             print(f"[KOLODA ERROR] {e}", flush=True)
             traceback.print_exc()
@@ -2592,6 +2774,7 @@ def handle_message(vk_session, message_obj):
             img_bytes, _, _, _ = render_deck_image_from_base64(deck_code_candidate)
             # Код пользователь уже прислал — в ответе только картинка дек-листа
             send_deck_image(vk_session, peer_id, img_bytes, " ")
+            maybe_award_command_score(vk_session, peer_id, user_id)
         except Exception as e:
             print(f"[DECK B64 ERROR] {e}", flush=True)
             traceback.print_exc()
@@ -2645,7 +2828,9 @@ def handle_message(vk_session, message_obj):
         return
 
     clear_pending_card_choice(peer_id, user_id)
-    send_resolved_card(vk_session, peer_id, chosen_command, payload, card_query=card_query)
+    ok = send_resolved_card(vk_session, peer_id, chosen_command, payload, card_query=card_query)
+    if ok:
+        maybe_award_command_score(vk_session, peer_id, user_id)
 
 def _safe_handle(vk_session, message_obj):
     try:
