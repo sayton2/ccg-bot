@@ -73,6 +73,8 @@ FRAGMENT_CROP_RATIOS = [0.11, 0.14, 0.20, 0.32, 0.45, 0.58, 0.72]
 TEXT_REVEAL_RATIOS = [0.08, 0.10, 0.18, 0.32, 0.50, 0.70, 0.92]
 # Радиус GaussianBlur по уровню подсказки (сильнее на старте)
 BLUR_RADII = [30, 26, 20, 14, 10, 7, 4]
+# После обрезки прозрачных полей дополнительно отступаем внутрь рамки карты
+CONTEST_FRAME_INSET = 0.08
 # Метаданные открываются по одному, чтобы первая подсказка была слабой
 TEXT_TYPE_FROM_LEVEL = 1     # 1-я подсказка: только тип
 TEXT_ELEMENT_FROM_LEVEL = 2  # 2-я: + стихия
@@ -2025,17 +2027,39 @@ def _contest_blur_radius(hint_level=0):
     idx = min(max(int(hint_level), 0), len(BLUR_RADII) - 1)
     return BLUR_RADII[idx]
 
+def extract_contest_card_region(img, inset_ratio=None):
+    """
+    Оставляет только саму карту: срезает прозрачные поля и отступает внутрь рамки.
+    """
+    if inset_ratio is None:
+        inset_ratio = CONTEST_FRAME_INSET
+    rgba = img.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    mask = alpha.point(lambda a: 255 if a >= 24 else 0)
+    bbox = mask.getbbox() or rgba.getbbox()
+    if bbox:
+        rgba = rgba.crop(bbox)
+    w, h = rgba.size
+    inset_x = max(1, int(round(w * float(inset_ratio))))
+    inset_y = max(1, int(round(h * float(inset_ratio))))
+    if w > 2 * inset_x + 40 and h > 2 * inset_y + 40:
+        rgba = rgba.crop((inset_x, inset_y, w - inset_x, h - inset_y))
+    bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+    bg.alpha_composite(rgba)
+    return bg.convert("RGB")
+
 def make_contest_crop(img_bytes, clue_type, center_rel=None, size_ratio=0.12, blur_radius=None):
     """
-    Кроп фрагмента карты.
+    Кроп фрагмента только внутри рамки карты.
     size_ratio — доля min(w,h); на старте ~11–12%.
-    center_rel — (cx, cy) в долях [0..1]; если None, выбирается случайно и возвращается.
+    center_rel — (cx, cy) в долях [0..1] относительно внутренней области карты.
     """
     try:
+        card = extract_contest_card_region(Image.open(io.BytesIO(img_bytes)))
         if clue_type == "fragment":
-            base = Image.open(io.BytesIO(img_bytes)).convert("L")
+            base = card.convert("L")
         else:
-            base = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+            base = card.convert("RGB")
         zw, zh = max(1, int(base.width * 2.5)), max(1, int(base.height * 2.5))
         img = base.resize((zw, zh), Image.Resampling.BILINEAR)
         if clue_type == "blur":
