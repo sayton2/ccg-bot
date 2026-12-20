@@ -3180,7 +3180,7 @@ def get_user_name(vk_session, user_id):
 def format_bot_commands():
     """Справка по всем командам бота для !команды."""
     return "\n".join([
-        "📋 Команды бота CardHero Connect",
+        "📋 Команды бота Easy-Play Bot BGO",
         "",
         "🃏 Карты",
         "!бго <имя> — карта Берсерк Герои. Пример: !бго Афари",
