@@ -25,6 +25,9 @@ from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from urllib.parse import urljoin
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import difflib
+import math
+import hashlib
+from requests.adapters import HTTPAdapter
 
 app = Flask(__name__)
 
@@ -67,11 +70,13 @@ HINT_INTERVAL_SEC = 1800  # подсказки каждые 30 минут
 # Доля стороны карты / сила blur: старт и первые 2 подсказки слабые, дальше легче
 BLUR_CROP_RATIOS = [0.12, 0.15, 0.22, 0.34, 0.48, 0.62, 0.75]
 FRAGMENT_CROP_RATIOS = [0.11, 0.14, 0.20, 0.32, 0.45, 0.58, 0.72]
-TEXT_REVEAL_RATIOS = [0.08, 0.14, 0.28, 0.45, 0.62, 0.78, 0.92]
+TEXT_REVEAL_RATIOS = [0.08, 0.10, 0.18, 0.32, 0.50, 0.70, 0.92]
 # Радиус GaussianBlur по уровню подсказки (сильнее на старте)
 BLUR_RADII = [30, 26, 20, 14, 10, 7, 4]
-# До какого hint_level в text-режиме скрывать стоимость/стихию/тип (0 и 1 = старт + 1-я подсказка)
-TEXT_META_FROM_LEVEL = 2
+# Метаданные открываются по одному, чтобы первая подсказка была слабой
+TEXT_TYPE_FROM_LEVEL = 1     # 1-я подсказка: только тип
+TEXT_ELEMENT_FROM_LEVEL = 2  # 2-я: + стихия
+TEXT_COST_FROM_LEVEL = 3     # 3-я: + стоимость
 
 ELEMENT_NAMES_RU = {
     'les': 'Лес', 'stepi': 'Степи', 'gory': 'Горы',
@@ -145,10 +150,70 @@ GAME_DB_TTL = 30 * 60      # кэш базы карт/героев, сек
 
 ATTACHMENT_CACHE = {}
 CARD_IMAGE_CACHE = {}
+CARD_JPEG_CACHE = {}
 CARD_META_CACHE = {}
+DECK_JPEG_CACHE = {}
+DECK_ATTACHMENT_CACHE = {}
+IMAGE_URL_CACHE = {}
 SITE_FILES_INDEX = []
 INDEX_LOCK = threading.Lock()
 CACHE_LOCK = threading.Lock()
+USER_NAME_CACHE = {}
+_TITLE_CATALOG = []
+_TITLE_CATALOG_LOCK = threading.Lock()
+
+CACHE_DIR = os.environ.get("BOT_CACHE_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".bot_cache"))
+CARD_IMAGE_CACHE_MAX = 250
+IMAGE_URL_CACHE_MAX = 180
+DECK_JPEG_CACHE_MAX = 40
+
+HTTP = requests.Session()
+_http_adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24)
+HTTP.mount("https://", _http_adapter)
+HTTP.mount("http://", _http_adapter)
+HTTP.headers.update(BROWSER_HEADERS)
+
+def http_get(url, **kwargs):
+    kwargs.setdefault("timeout", 10)
+    kwargs.setdefault("headers", BROWSER_HEADERS)
+    return HTTP.get(url, **kwargs)
+
+def _cache_path(kind, key):
+    digest = hashlib.sha1(str(key).encode("utf-8")).hexdigest()
+    folder = os.path.join(CACHE_DIR, kind)
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, digest)
+
+def disk_cache_get(kind, key):
+    path = _cache_path(kind, key)
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                data = f.read()
+            return data or None
+    except Exception:
+        return None
+    return None
+
+def disk_cache_put(kind, key, data):
+    if not data:
+        return
+    path = _cache_path(kind, key)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except Exception as e:
+        print(f"[DISK CACHE ERROR] {kind}: {e}", flush=True)
+
+def _cache_put_limited(cache, key, value, limit):
+    cache[key] = value
+    extra = len(cache) - int(limit)
+    if extra > 0:
+        for old in list(cache.keys())[:extra]:
+            cache.pop(old, None)
+
 
 # Ожидание выбора карты номером после нечёткого поиска: "peer:user" -> {command, titles, query, expires_at}
 PENDING_CARD_CHOICES = {}
@@ -159,6 +224,7 @@ _GAME_DB = {
     'heroes': {},      # primary game_id -> hero
     'cards': {},       # primary game_id -> card
     'by_title': {},    # title.lower() -> entity
+    'by_norm': {},     # normalize_card_query(title) -> entity
     'by_wp_id': {},    # str(wp_id) -> entity
     'lookup': {},      # любой ключ (hex/LE/crc32/slug/id) -> entity
     'loaded_at': 0,
@@ -166,6 +232,12 @@ _GAME_DB = {
 _PUBLIC_DECKS_CACHE = {'items': [], 'loaded_at': 0}
 _GAME_DB_LOCK = threading.Lock()
 _PUBLIC_DECKS_LOCK = threading.Lock()
+_GAME_DB_REFRESHING = False
+_PUBLIC_DECKS_REFRESHING = False
+_GAME_DB_REFRESH_LOCK = threading.Lock()
+_PUBLIC_DECKS_REFRESH_LOCK = threading.Lock()
+_GAME_DB_LOAD_LOCK = threading.Lock()
+_ELEMENT_CACHE_SAVED_AT = 0
 
 # ==================== КЭШ И СОСТОЯНИЕ ====================
 
@@ -534,12 +606,10 @@ def normalize_card_query(text):
     t = re.sub(r'[\s\-_/]+', ' ', t).strip()
     return t
 
-def get_card_title_catalog():
-    """Каталог названий карт/героев из локальной базы ep-ccg."""
-    try:
-        db = ensure_game_db()
-    except Exception:
-        return []
+def _rebuild_title_catalog(db=None):
+    """Пересобирает кэш названий после загрузки игровой базы."""
+    global _TITLE_CATALOG
+    db = db or _GAME_DB
     titles = set()
     for bucket in (
         (db.get('by_title') or {}).values(),
@@ -550,7 +620,21 @@ def get_card_title_catalog():
             title = str((ent or {}).get('title') or '').strip()
             if title:
                 titles.add(title)
-    return sorted(titles)
+    catalog = sorted(titles)
+    with _TITLE_CATALOG_LOCK:
+        _TITLE_CATALOG = catalog
+    return catalog
+
+def get_card_title_catalog():
+    """Каталог названий карт/героев из локальной базы ep-ccg."""
+    with _TITLE_CATALOG_LOCK:
+        if _TITLE_CATALOG:
+            return list(_TITLE_CATALOG)
+    try:
+        db = ensure_game_db()
+    except Exception:
+        return []
+    return _rebuild_title_catalog(db)
 
 def _title_contains_query(query, title):
     """
@@ -801,26 +885,49 @@ def send_resolved_card(vk_session, peer_id, chosen_command, card_name_ru, card_q
         })
         return True
 
-    photo_content, _ = download_card_image_fast(card_name_ru)
-    full_filename = "api"
-    if not photo_content:
-        cleaned_text = card_name_norm.replace(" ", "-")
-        card_name_lat = to_lat(cleaned_text)
-        prefix = "bgo-" if chosen_command == "!бго" else "bk-"
-        ideal_filename = prefix + card_name_lat + ".webp"
-        headers = {'User-Agent': 'Mozilla/5.0'}
-        photo_content = _try_fetch_filename(ideal_filename, headers)
-        if not photo_content:
-            smart_filename = get_smart_filename(ideal_filename)
-            if smart_filename != ideal_filename:
-                photo_content = _try_fetch_filename(smart_filename, headers)
-            full_filename = smart_filename
-        else:
-            full_filename = ideal_filename
+    jpeg_key = card_name_norm
+    with CACHE_LOCK:
+        card_jpeg = CARD_JPEG_CACHE.get(jpeg_key)
+    if not card_jpeg:
+        card_jpeg = disk_cache_get('jpeg', jpeg_key)
+        if card_jpeg:
+            with CACHE_LOCK:
+                CARD_JPEG_CACHE[jpeg_key] = card_jpeg
 
-    if photo_content:
+    photo_content = None
+    full_filename = "api"
+    if not card_jpeg:
         try:
-            card_jpeg = prepare_card_square_jpeg(photo_content)
+            vk_session.method('messages.send', {
+                'peer_id': peer_id,
+                'message': f"🔎 Ищу карту «{card_name_ru}»…",
+                'random_id': rnd_id(),
+            })
+        except Exception:
+            pass
+        photo_content, _ = download_card_image_fast(card_name_ru)
+        if not photo_content:
+            cleaned_text = card_name_norm.replace(" ", "-")
+            card_name_lat = to_lat(cleaned_text)
+            prefix = "bgo-" if chosen_command == "!бго" else "bk-"
+            ideal_filename = prefix + card_name_lat + ".webp"
+            headers = {'User-Agent': 'Mozilla/5.0'}
+            photo_content = _try_fetch_filename(ideal_filename, headers)
+            if not photo_content:
+                smart_filename = get_smart_filename(ideal_filename)
+                if smart_filename != ideal_filename:
+                    photo_content = _try_fetch_filename(smart_filename, headers)
+                full_filename = smart_filename
+            else:
+                full_filename = ideal_filename
+
+    if card_jpeg or photo_content:
+        try:
+            if not card_jpeg:
+                card_jpeg = prepare_card_square_jpeg(photo_content)
+                with CACHE_LOCK:
+                    CARD_JPEG_CACHE[jpeg_key] = card_jpeg
+                disk_cache_put('jpeg', jpeg_key, card_jpeg)
             attachment = upload_and_get_attachment(vk_session, card_jpeg, 'card.jpg', peer_id)
             ATTACHMENT_CACHE[cache_key] = attachment
             ATTACHMENT_CACHE[cache_key_query] = attachment
@@ -895,7 +1002,7 @@ def resolve_card_meta(card_name_ru):
     # 1. Поиск по slug — точное совпадение (надёжнее для новых карт)
     slug_candidate = to_lat(key)
     try:
-        res = requests.get(
+        res = http_get(
             "https://ep-ccg.ru/wp-json/wp/v2/mmf_card",
             params={'slug': slug_candidate, '_fields': 'id,featured_media,title,class_list,slug'},
             headers=BROWSER_HEADERS, timeout=7
@@ -907,14 +1014,14 @@ def resolve_card_meta(card_name_ru):
                 with CACHE_LOCK:
                     CARD_META_CACHE[key] = result
                 ELEMENT_CACHE[result[0]] = result[2]
-                save_json(ELEMENT_CACHE_FILE, ELEMENT_CACHE)
+                maybe_save_element_cache()
                 return result
     except Exception as e:
         print(f"[META SLUG ERROR] {card_name_ru}: {e}", flush=True)
 
     # 2. Полнотекстовый поиск с увеличенным лимитом
     try:
-        res = requests.get(
+        res = http_get(
             "https://ep-ccg.ru/wp-json/wp/v2/mmf_card",
             params={'search': card_name_ru, 'per_page': 50, '_fields': 'id,featured_media,title,class_list,slug'},
             headers=BROWSER_HEADERS, timeout=7
@@ -936,30 +1043,33 @@ def resolve_card_meta(card_name_ru):
         with CACHE_LOCK:
             CARD_META_CACHE[key] = result
         ELEMENT_CACHE[result[0]] = result[2]
-        save_json(ELEMENT_CACHE_FILE, ELEMENT_CACHE)
+        maybe_save_element_cache()
         return result
     except Exception as e:
         print(f"[META ERROR] {card_name_ru}: {e}", flush=True)
     return None
 
+def maybe_save_element_cache():
+    global _ELEMENT_CACHE_SAVED_AT
+    now = time.time()
+    if now - float(_ELEMENT_CACHE_SAVED_AT or 0) < 30:
+        return
+    _ELEMENT_CACHE_SAVED_AT = now
+    save_json(ELEMENT_CACHE_FILE, ELEMENT_CACHE)
+
+def _remember_card_image(key, img, element_key):
+    result = (img, element_key or 'nejtraly')
+    with CACHE_LOCK:
+        _cache_put_limited(CARD_IMAGE_CACHE, key, result, CARD_IMAGE_CACHE_MAX)
+    disk_cache_put('card', key, img)
+    return result
+
 def _download_game_db_image(card_name_ru):
     """
-    Картинка из berserk/v1/data (герои/карты без wp media или с unnamed-file-*.webp).
+    Картинка из berserk/v1/data (основной быстрый путь).
     Возвращает (bytes, element_key) или (None, None).
     """
     ent = _lookup_game_card_by_title(card_name_ru)
-    if not ent:
-        # нормализованный ключ: «Кощей  Бессмертный» и т.п.
-        want = normalize_card_query(card_name_ru)
-        if want:
-            try:
-                db = ensure_game_db()
-                for title, candidate in (db.get('by_title') or {}).items():
-                    if normalize_card_query(title) == want:
-                        ent = candidate
-                        break
-            except Exception:
-                ent = None
     if not ent:
         return None, None
     image_url = str(ent.get('image') or '').strip()
@@ -976,39 +1086,32 @@ def download_card_image_fast(card_name_ru):
     with CACHE_LOCK:
         if key in CARD_IMAGE_CACHE:
             return CARD_IMAGE_CACHE[key]
+    disk = disk_cache_get('card', key)
+    if disk:
+        return _remember_card_image(key, disk, 'nejtraly')
+
+    # Сначала игровая база: один URL, без WP slug/search/media
+    img, elem = _download_game_db_image(card_name_ru)
+    if img:
+        return _remember_card_image(key, img, elem)
+
     element_key = None
     meta = resolve_card_meta(card_name_ru)
     if meta:
         slug, media_id, element_key = meta
         if media_id:
             try:
-                media_res = requests.get(
+                media_res = http_get(
                     f"https://ep-ccg.ru/wp-json/wp/v2/media/{media_id}",
                     params={'_fields': 'source_url'}, headers=BROWSER_HEADERS, timeout=7,
                 )
                 if media_res.status_code == 200:
                     image_url = media_res.json().get('source_url')
-                    if image_url:
-                        img_res = requests.get(
-                            image_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10,
-                        )
-                        if img_res.status_code == 200 and img_res.content:
-                            result = (img_res.content, element_key)
-                            with CACHE_LOCK:
-                                CARD_IMAGE_CACHE[key] = result
-                            return result
+                    img_bytes = download_image_url(image_url) if image_url else None
+                    if img_bytes:
+                        return _remember_card_image(key, img_bytes, element_key)
             except Exception as e:
                 print(f"[IMG DOWNLOAD ERROR] {card_name_ru}: {e}", flush=True)
-
-    # Fallback: URL из игровой базы (часто у героев без mmf_card / wp_id)
-    img, elem = _download_game_db_image(card_name_ru)
-    if img:
-        element_key = elem or element_key or 'nejtraly'
-        result = (img, element_key)
-        with CACHE_LOCK:
-            CARD_IMAGE_CACHE[key] = result
-        print(f"[IMG GAME DB] «{card_name_ru}»", flush=True)
-        return result
     return None, element_key
 
 # ==================== СТИХИЯ КАРТЫ ====================
@@ -1035,7 +1138,7 @@ POSSIBLE_PATHS = [
 def fetch_photo(path, full_filename, headers):
     photo_url = urljoin("https://ep-ccg.ru", f"{path.strip('/')}/{full_filename}")
     try:
-        res = requests.get(photo_url, headers=headers, timeout=4)
+        res = http_get(photo_url, headers=headers, timeout=4)
         if res.status_code == 200:
             return res.content
     except:
@@ -1285,7 +1388,7 @@ def _register_entity(lookup, by_title, by_wp_id, entity, *, primary_map=None, ov
 def _load_approved_maps():
     """approvedMaps из /berserk/v1/mappings: {old_game_id_hex: wp_id} (как в dekbilder)."""
     try:
-        res = requests.get(BERSERK_MAPPINGS_URL, headers=BROWSER_HEADERS, timeout=15)
+        res = http_get(BERSERK_MAPPINGS_URL, headers=BROWSER_HEADERS, timeout=15)
         if res.status_code != 200:
             return {}
         data = res.json()
@@ -1349,56 +1452,92 @@ def _enrich_aliases_from_public_decks(lookup, by_title, by_wp_id):
             by_title[hero_title.lower()] = entity
     return added
 
-def ensure_game_db(force=False):
-    """Локальная база героев/карт + полный lookup (hex/LE/crc32/slug/wp_id/legacy)."""
+def _load_game_db_now():
+    """Скачивает и собирает игровую базу. Вызывать из warmup / фона / первой загрузки."""
+    res = http_get(BERSERK_DATA_URL, headers=BROWSER_HEADERS, timeout=30)
+    res.raise_for_status()
+    data = res.json()
+    heroes, cards, by_title, by_norm, by_wp_id, lookup = {}, {}, {}, {}, {}, {}
+
+    for h in data.get('heroes') or []:
+        _register_entity(lookup, by_title, by_wp_id, h, primary_map=heroes, overwrite=True)
+    for c in data.get('cards') or []:
+        _register_entity(lookup, by_title, by_wp_id, c, primary_map=cards, overwrite=False)
+
+    maps = _load_approved_maps()
+    mapped = 0
+    for old_gid, wp_id in maps.items():
+        ent = by_wp_id.get(str(wp_id))
+        if not ent:
+            continue
+        for key in (str(old_gid).lower(), _to_le_hex(old_gid), _crc32_hex(old_gid)):
+            if key and key not in lookup:
+                lookup[key] = ent
+                mapped += 1
+
+    aliased = _enrich_aliases_from_public_decks(lookup, by_title, by_wp_id)
+    for title, ent in by_title.items():
+        norm = normalize_card_query(title)
+        if norm and norm not in by_norm:
+            by_norm[norm] = ent
+
     with _GAME_DB_LOCK:
-        age = time.time() - _GAME_DB['loaded_at']
-        if not force and _GAME_DB['lookup'] and age < GAME_DB_TTL:
+        _GAME_DB['heroes'] = heroes
+        _GAME_DB['cards'] = cards
+        _GAME_DB['by_title'] = by_title
+        _GAME_DB['by_norm'] = by_norm
+        _GAME_DB['by_wp_id'] = by_wp_id
+        _GAME_DB['lookup'] = lookup
+        _GAME_DB['loaded_at'] = time.time()
+    _rebuild_title_catalog(_GAME_DB)
+    print(
+        f"[GAME DB] героев={len(heroes)}, карт={len(cards)}, "
+        f"lookup={len(lookup)}, maps={mapped}, aliases={aliased}",
+        flush=True,
+    )
+    return _GAME_DB
+
+def _refresh_game_db_async():
+    global _GAME_DB_REFRESHING
+    with _GAME_DB_REFRESH_LOCK:
+        if _GAME_DB_REFRESHING:
+            return
+        _GAME_DB_REFRESHING = True
+
+    def _run():
+        global _GAME_DB_REFRESHING
+        try:
+            _load_game_db_now()
+        except Exception as e:
+            print(f"[GAME DB REFRESH ERROR] {e}", flush=True)
+        finally:
+            with _GAME_DB_REFRESH_LOCK:
+                _GAME_DB_REFRESHING = False
+
+    threading.Thread(target=_run, daemon=True).start()
+
+def ensure_game_db(force=False):
+    """Локальная база героев/карт. Просроченный кэш отдаём сразу и обновляем в фоне."""
+    with _GAME_DB_LOCK:
+        has_data = bool(_GAME_DB.get('lookup'))
+        age = time.time() - float(_GAME_DB.get('loaded_at') or 0)
+    if has_data and not force:
+        if age >= GAME_DB_TTL:
+            _refresh_game_db_async()
+        return _GAME_DB
+    with _GAME_DB_LOAD_LOCK:
+        with _GAME_DB_LOCK:
+            has_data = bool(_GAME_DB.get('lookup'))
+            age = time.time() - float(_GAME_DB.get('loaded_at') or 0)
+        if has_data and not force:
             return _GAME_DB
-    try:
-        res = requests.get(BERSERK_DATA_URL, headers=BROWSER_HEADERS, timeout=30)
-        res.raise_for_status()
-        data = res.json()
-        heroes, cards, by_title, by_wp_id, lookup = {}, {}, {}, {}, {}
-
-        for h in data.get('heroes') or []:
-            _register_entity(lookup, by_title, by_wp_id, h, primary_map=heroes, overwrite=True)
-        for c in data.get('cards') or []:
-            _register_entity(lookup, by_title, by_wp_id, c, primary_map=cards, overwrite=False)
-
-        # Официальные алиасы old_game_id → wp_id (если mappings не пустой)
-        maps = _load_approved_maps()
-        mapped = 0
-        for old_gid, wp_id in maps.items():
-            ent = by_wp_id.get(str(wp_id))
-            if not ent:
-                continue
-            for key in (str(old_gid).lower(), _to_le_hex(old_gid), _crc32_hex(old_gid)):
-                if key and key not in lookup:
-                    lookup[key] = ent
-                    mapped += 1
-
-        # Legacy hex из публичных колод (например Илариэль: 659111e1)
-        aliased = _enrich_aliases_from_public_decks(lookup, by_title, by_wp_id)
-
-        with _GAME_DB_LOCK:
-            _GAME_DB['heroes'] = heroes
-            _GAME_DB['cards'] = cards
-            _GAME_DB['by_title'] = by_title
-            _GAME_DB['by_wp_id'] = by_wp_id
-            _GAME_DB['lookup'] = lookup
-            _GAME_DB['loaded_at'] = time.time()
-            print(
-                f"[GAME DB] героев={len(heroes)}, карт={len(cards)}, "
-                f"lookup={len(lookup)}, maps={mapped}, aliases={aliased}",
-                flush=True,
-            )
-            return dict(_GAME_DB)
-    except Exception as e:
-        print(f"[GAME DB ERROR] {e}", flush=True)
-        traceback.print_exc()
-        with _GAME_DB_LOCK:
-            return dict(_GAME_DB)
+        try:
+            return _load_game_db_now()
+        except Exception as e:
+            print(f"[GAME DB ERROR] {e}", flush=True)
+            traceback.print_exc()
+            with _GAME_DB_LOCK:
+                return dict(_GAME_DB)
 
 def resolve_game_entity(game_id):
     """
@@ -1502,9 +1641,21 @@ def decode_deck_bhd1(code):
 def download_image_url(url):
     if not url:
         return None
+    with CACHE_LOCK:
+        cached = IMAGE_URL_CACHE.get(url)
+    if cached:
+        return cached
+    disk = disk_cache_get('img', url)
+    if disk:
+        with CACHE_LOCK:
+            _cache_put_limited(IMAGE_URL_CACHE, url, disk, IMAGE_URL_CACHE_MAX)
+        return disk
     try:
-        res = requests.get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
+        res = http_get(url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=10)
         if res.status_code == 200 and res.content:
+            with CACHE_LOCK:
+                _cache_put_limited(IMAGE_URL_CACHE, url, res.content, IMAGE_URL_CACHE_MAX)
+            disk_cache_put('img', url, res.content)
             return res.content
     except Exception as e:
         print(f"[IMG URL ERROR] {url}: {e}", flush=True)
@@ -1558,18 +1709,29 @@ def deck_entries_to_card_rows(decoded):
 
 def render_deck_image_from_base64(code):
     decoded = decode_deck_bhd1(code)
+    cache_key = str(decoded.get('code') or code or '').strip()
+    if cache_key:
+        with CACHE_LOCK:
+            cached = DECK_JPEG_CACHE.get(cache_key)
+        if cached:
+            return cached, '', 0, decoded
+        disk = disk_cache_get('deck', cache_key)
+        if disk:
+            with CACHE_LOCK:
+                _cache_put_limited(DECK_JPEG_CACHE, cache_key, disk, DECK_JPEG_CACHE_MAX)
+            return disk, '', 0, decoded
     hero_name, total, rows = deck_entries_to_card_rows(decoded)
     if not rows:
         raise ValueError('В колоде нет карт')
     img_bytes = build_deck_image(hero_name, total, 60, rows)
+    if cache_key and img_bytes:
+        with CACHE_LOCK:
+            _cache_put_limited(DECK_JPEG_CACHE, cache_key, img_bytes, DECK_JPEG_CACHE_MAX)
+        disk_cache_put('deck', cache_key, img_bytes)
     return img_bytes, hero_name, total, decoded
 
-def fetch_public_decks(force=False):
-    with _PUBLIC_DECKS_LOCK:
-        age = time.time() - _PUBLIC_DECKS_CACHE['loaded_at']
-        if not force and _PUBLIC_DECKS_CACHE['items'] and age < PUBLIC_DECKS_TTL:
-            return list(_PUBLIC_DECKS_CACHE['items'])
-    res = requests.get(PUBLIC_DECKS_URL, headers=BROWSER_HEADERS, timeout=30)
+def _load_public_decks_now():
+    res = http_get(PUBLIC_DECKS_URL, headers=BROWSER_HEADERS, timeout=30)
     res.raise_for_status()
     items = res.json()
     if not isinstance(items, list):
@@ -1579,6 +1741,35 @@ def fetch_public_decks(force=False):
         _PUBLIC_DECKS_CACHE['loaded_at'] = time.time()
     print(f"[PUBLIC DECKS] загружено {len(items)} колод", flush=True)
     return list(items)
+
+def _refresh_public_decks_async():
+    global _PUBLIC_DECKS_REFRESHING
+    with _PUBLIC_DECKS_REFRESH_LOCK:
+        if _PUBLIC_DECKS_REFRESHING:
+            return
+        _PUBLIC_DECKS_REFRESHING = True
+
+    def _run():
+        global _PUBLIC_DECKS_REFRESHING
+        try:
+            _load_public_decks_now()
+        except Exception as e:
+            print(f"[PUBLIC DECKS REFRESH ERROR] {e}", flush=True)
+        finally:
+            with _PUBLIC_DECKS_REFRESH_LOCK:
+                _PUBLIC_DECKS_REFRESHING = False
+
+    threading.Thread(target=_run, daemon=True).start()
+
+def fetch_public_decks(force=False):
+    with _PUBLIC_DECKS_LOCK:
+        items = list(_PUBLIC_DECKS_CACHE['items'])
+        age = time.time() - float(_PUBLIC_DECKS_CACHE['loaded_at'] or 0)
+    if items and not force:
+        if age >= PUBLIC_DECKS_TTL:
+            _refresh_public_decks_async()
+        return items
+    return _load_public_decks_now()
 
 def find_best_public_deck(hero_query):
     """Фильтр по герою; лучшая колода: winrate ↓, число игр ↓; предпочтение с game_code."""
@@ -1691,7 +1882,13 @@ def format_deck_caption(deck_obj, game_code=''):
     return "\n".join(x for x in lines if x is not None)
 
 def send_deck_image(vk_session, peer_id, img_bytes, message=' '):
-    attachment = upload_and_get_attachment(vk_session, img_bytes, 'deck.jpg', peer_id)
+    cache_key = hashlib.sha1(img_bytes or b'').hexdigest()
+    with CACHE_LOCK:
+        attachment = DECK_ATTACHMENT_CACHE.get(cache_key)
+    if not attachment:
+        attachment = upload_and_get_attachment(vk_session, img_bytes, 'deck.jpg', peer_id)
+        with CACHE_LOCK:
+            _cache_put_limited(DECK_ATTACHMENT_CACHE, cache_key, attachment, DECK_JPEG_CACHE_MAX)
     vk_session.method('messages.send', {
         'peer_id': peer_id,
         'message': message or ' ',
@@ -1816,7 +2013,11 @@ def _parse_card_type(class_list):
 def _lookup_game_card_by_title(card_name):
     try:
         db = ensure_game_db()
-        return db['by_title'].get((card_name or '').strip().lower()) or {}
+        key = (card_name or '').strip().lower()
+        ent = (db.get('by_title') or {}).get(key)
+        if ent:
+            return ent
+        return (db.get('by_norm') or {}).get(normalize_card_query(card_name)) or {}
     except Exception:
         return {}
 
@@ -1879,7 +2080,23 @@ def make_blur_crop(img_bytes, center_rel=None, size_ratio=0.12, blur_radius=30):
 def make_fragment_crop(img_bytes, center_rel=None, size_ratio=0.11):
     return make_contest_crop(img_bytes, "fragment", center_rel=center_rel, size_ratio=size_ratio)
 
-def mask_ability_text(card_text, card_name, reveal_ratio=0.08):
+def _text_ability_keep(word_count, hint_level):
+    """Сколько слов способности открыть: с каждой подсказкой строго больше, если текст длинный."""
+    n = max(0, int(word_count or 0))
+    if n <= 0:
+        return 0
+    ratios = TEXT_REVEAL_RATIOS
+    lvl = min(max(int(hint_level or 0), 0), len(ratios) - 1)
+    keep = max(1, math.ceil(n * float(ratios[lvl])))
+    keep = min(keep, n)
+    if lvl > 0:
+        prev = _text_ability_keep(n, lvl - 1)
+        # 1-я подсказка: всего +1 слово, дальше чуть щедрее
+        step = 1 if lvl == 1 else 2
+        keep = max(keep, min(n, prev + step))
+    return keep
+
+def mask_ability_text(card_text, card_name, reveal_ratio=0.08, hint_level=None):
     """Урезанный текст способности без имени карты."""
     text = re.sub(r'<[^>]+>', '', card_text or '')
     text = re.sub(r'\s+', ' ', text.strip())
@@ -1893,9 +2110,11 @@ def mask_ability_text(card_text, card_name, reveal_ratio=0.08):
     words = text.split()
     if not words:
         return "███"
-    # На слабых уровнях показываем минимум слов
-    keep = max(1, int(len(words) * float(reveal_ratio)))
-    keep = min(keep, len(words))
+    if hint_level is None:
+        keep = max(1, math.ceil(len(words) * float(reveal_ratio)))
+        keep = min(keep, len(words))
+    else:
+        keep = _text_ability_keep(len(words), hint_level)
     shown = []
     for i, w in enumerate(words[:keep]):
         if len(w) <= 3 or w in ('???', '—', '-'):
@@ -1910,7 +2129,9 @@ def mask_ability_text(card_text, card_name, reveal_ratio=0.08):
 def build_text_clue_message(state, hint_level=0, is_hourly=False):
     ratios = TEXT_REVEAL_RATIOS
     reveal = ratios[min(hint_level, len(ratios) - 1)]
-    ability = mask_ability_text(state.get('card_text'), state.get('card_name'), reveal)
+    ability = mask_ability_text(
+        state.get('card_text'), state.get('card_name'), reveal, hint_level=hint_level,
+    )
     reward = int(state.get('reward') or CONTEST_FIRST_REWARD)
     header = "💡 Подсказка!" if is_hourly else "🎯 Угадай карту по описанию!"
     reward_line = (
@@ -1920,25 +2141,47 @@ def build_text_clue_message(state, hint_level=0, is_hourly=False):
         f"Карта раскроется через 2 минуты после первого ответа (или в 23:55)."
     )
     lines = [header, ""]
-    # Метаданные (стоимость/стихия/тип) — только со 2-й подсказки
-    if int(hint_level) >= TEXT_META_FROM_LEVEL:
-        element = ELEMENT_NAMES_RU.get(state.get('element'), state.get('element') or '—')
-        card_type = TYPE_NAMES_RU.get(state.get('card_type'), state.get('card_type') or '—')
+    lvl = int(hint_level or 0)
+    show_type = lvl >= TEXT_TYPE_FROM_LEVEL
+    show_element = lvl >= TEXT_ELEMENT_FROM_LEVEL
+    show_cost = lvl >= TEXT_COST_FROM_LEVEL
+    if is_hourly:
+        opened = []
+        if show_cost:
+            opened.append("стоимость")
+        if show_element:
+            opened.append("стихия")
+        if show_type:
+            opened.append("тип")
+        opened.append("чуть больше текста")
+        lines.append("Открыто: " + ", ".join(opened) + ".")
+        lines.append("")
+    if show_cost:
         cost = state.get('cost')
         cost_s = str(cost) if cost is not None and cost != '' else '?'
-        lines.extend([
-            f"💰 Стоимость: {cost_s}",
-            f"🌀 Стихия: {element}",
-            f"🏷 Тип: {card_type}",
-        ])
-    else:
-        lines.append("🔒 Стоимость, стихия и тип откроются позже.")
+        lines.append(f"💰 Стоимость: {cost_s}")
+    if show_element:
+        element = ELEMENT_NAMES_RU.get(state.get('element'), state.get('element') or '—')
+        lines.append(f"🌀 Стихия: {element}")
+    if show_type:
+        card_type = TYPE_NAMES_RU.get(state.get('card_type'), state.get('card_type') or '—')
+        lines.append(f"🏷 Тип: {card_type}")
+    hidden = []
+    if not show_cost:
+        hidden.append("стоимость")
+    if not show_element:
+        hidden.append("стихия")
+    if not show_type:
+        hidden.append("тип")
+    if hidden:
+        lines.append("🔒 Ещё закрыто: " + ", ".join(hidden) + ".")
     lines.extend([
         f"📜 Способность:\n«{ability}»",
         "",
         reward_line,
     ])
     return "\n".join(lines)
+
 
 def _contest_crop_ratio(clue_type, hint_level):
     table = BLUR_CROP_RATIOS if clue_type == "blur" else FRAGMENT_CROP_RATIOS
@@ -2198,6 +2441,7 @@ def check_contest_answer(vk_session, peer_id, user_id, user_name, text):
         return False
     if _user_already_won(state, user_id):
         return False
+    user_name = user_name or get_user_name(vk_session, user_id)
 
     now = moscow_now()
     winners = _contest_winners(state)
@@ -2752,11 +2996,17 @@ def monthly_reset_scheduler(vk_session=None):
 # ==================== ОБРАБОТКА СООБЩЕНИЙ ====================
 
 def get_user_name(vk_session, user_id):
+    uid = str(user_id or '')
+    if uid and uid in USER_NAME_CACHE:
+        return USER_NAME_CACHE[uid]
     try:
         result = vk_session.method('users.get', {'user_ids': user_id})
         users = result if isinstance(result, list) else result.get('response', [])
         if users:
-            return f"{users[0].get('first_name', '')} {users[0].get('last_name', '')}".strip()
+            name = f"{users[0].get('first_name', '')} {users[0].get('last_name', '')}".strip()
+            if uid and name:
+                USER_NAME_CACHE[uid] = name
+            return name or "Игрок"
     except:
         pass
     return "Игрок"
@@ -2848,10 +3098,9 @@ def handle_message(vk_session, message_obj):
         maybe_award_command_score(vk_session, peer_id, user_id)
         return
 
-    # Викторина: без баллов за обычные сообщения
+    # Викторина: без баллов за обычные сообщения; имя VK берём только при верном ответе
     if peer_id in CONTEST_CHATS and user_id and user_id > 0:
-        user_name = get_user_name(vk_session, user_id)
-        if check_contest_answer(vk_session, peer_id, user_id, user_name, text_clean):
+        if check_contest_answer(vk_session, peer_id, user_id, None, text_clean):
             return
 
     if text_lower in ("!топ", "!top"):
@@ -3003,9 +3252,20 @@ def run_flask_server():
     print(f"[FLASK] Health-check на 0.0.0.0:{port}", flush=True)
     app.run(host='0.0.0.0', port=port, use_reloader=False, threaded=True)
 
+def warmup_runtime_caches():
+    """Прогрев базы, каталога и публичных колод, чтобы первые команды не ждали сеть."""
+    try:
+        ensure_game_db(force=True)
+        get_card_title_catalog()
+        fetch_public_decks(force=True)
+        print("[WARMUP] база карт и публичные колоды готовы", flush=True)
+    except Exception as e:
+        print(f"[WARMUP ERROR] {e}", flush=True)
+        traceback.print_exc()
+
 def run_vk_bot():
-    update_site_files_index()
-    threading.Thread(target=ensure_game_db, daemon=True).start()
+    threading.Thread(target=update_site_files_index, daemon=True).start()
+    threading.Thread(target=warmup_runtime_caches, daemon=True).start()
     vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
     threading.Thread(target=contest_scheduler, args=(vk_session,), daemon=True).start()
     threading.Thread(target=watchdog_loop, daemon=True).start()
