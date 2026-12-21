@@ -43,6 +43,12 @@ VK_TOKEN = os.environ.get("VK_TOKEN", "")
 GROUP_ID = int(os.environ.get("GROUP_ID", 202318207))
 OWNER_ID = int(os.environ.get("OWNER_ID", 0))
 ADMIN_VK_ID = int(os.environ.get("ADMIN_VK_ID", OWNER_ID or 0))
+TELEGRAM_TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
+TELEGRAM_OWNER_ID = int(os.environ.get("TELEGRAM_OWNER_ID", 0) or 0)
+VK_SESSION = None
+TG_BOT_ID = None
+TG_BOT_USERNAME = ""
+TG_FILE_CACHE = {}
 
 ELEMENT_CACHE_FILE   = "element_cache.json"
 BOT_DATA_FILE        = "bot_data.json"          # единый снимок: scores + state + meta
@@ -114,6 +120,191 @@ def watchdog_loop():
             os._exit(1)
 def rnd_id():
     return random.randint(0, 2**31)
+
+def to_chat_key(value, default_platform='vk'):
+    """Единый ключ чата: vk:<peer_id> или tg:<chat_id>. Старые VK id без префикса → vk:."""
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return f"tg:{value}" if value < 0 else f"{default_platform}:{value}"
+    s = str(value).strip()
+    if not s:
+        return None
+    low = s.lower()
+    if low.startswith("vk:") or low.startswith("tg:"):
+        platform, raw = s.split(":", 1)
+        return f"{platform.lower()}:{raw.strip()}"
+    if re.fullmatch(r"-?\d+", s):
+        if s.startswith("-"):
+            return f"tg:{s}"
+        return f"{default_platform}:{s}"
+    return None
+
+def split_chat_key(chat_key):
+    key = to_chat_key(chat_key) or str(chat_key or "")
+    if key.startswith("tg:"):
+        return "tg", key[3:]
+    if key.startswith("vk:"):
+        return "vk", key[3:]
+    return "vk", key
+
+def chat_platform(chat_key):
+    return split_chat_key(chat_key)[0]
+
+def _migrate_chat_map(raw):
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for key, value in raw.items():
+        out[to_chat_key(key) or str(key)] = value
+    return out
+
+class BotSession:
+    """Обёртка отправки: один handle_message для ВК и Telegram."""
+    def __init__(self, platform, vk_session=None):
+        self.platform = platform
+        self.vk_session = vk_session
+
+    def method(self, name, params=None):
+        params = params or {}
+        if name == 'messages.send':
+            return bot_send(
+                params.get('peer_id'),
+                params.get('message') or '',
+                attachment=params.get('attachment'),
+            )
+        if name == 'users.get':
+            if self.platform == 'tg':
+                return []
+            if not self.vk_session:
+                return []
+            return self.vk_session.method(name, params)
+        if self.vk_session:
+            return self.vk_session.method(name, params)
+        raise RuntimeError(f"Метод {name} недоступен для {self.platform}")
+
+def tg_api(method, data=None, files=None, timeout=35):
+    if not TELEGRAM_TOKEN:
+        raise RuntimeError("TELEGRAM_TOKEN не задан")
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{method}"
+    if files:
+        res = requests.post(url, data=data or {}, files=files, timeout=timeout)
+    else:
+        res = requests.post(url, json=data or {}, timeout=timeout)
+    payload = {}
+    try:
+        payload = res.json()
+    except Exception:
+        payload = {}
+    if res.status_code != 200 or not payload.get('ok'):
+        desc = payload.get('description') or res.text[:240]
+        raise RuntimeError(f"Telegram {method}: {desc}")
+    return payload.get('result')
+
+def tg_send_text(chat_id, text):
+    text = str(text or '')
+    if not text.strip():
+        text = ' '
+    # Telegram режет сообщения длиннее 4096 символов
+    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [' ']
+    last = None
+    for chunk in chunks:
+        last = tg_api('sendMessage', {
+            'chat_id': chat_id,
+            'text': chunk,
+            'disable_web_page_preview': True,
+        })
+    return last
+
+def tg_send_photo(chat_id, img_bytes, caption='', filename='image.jpg'):
+    caption = str(caption or '')
+    extra_text = ''
+    if len(caption) > 1024:
+        extra_text = caption
+        caption = ''
+    cache_key = hashlib.sha1(img_bytes or b'').hexdigest()
+    cached_id = TG_FILE_CACHE.get(cache_key)
+    data = {'chat_id': str(chat_id)}
+    if caption.strip():
+        data['caption'] = caption
+    if cached_id:
+        data['photo'] = cached_id
+        result = tg_api('sendPhoto', data)
+    else:
+        result = tg_api(
+            'sendPhoto',
+            data=data,
+            files={'photo': (filename, img_bytes, 'image/jpeg')},
+            timeout=60,
+        )
+        try:
+            photos = (result or {}).get('photo') or []
+            if photos:
+                TG_FILE_CACHE[cache_key] = photos[-1].get('file_id')
+        except Exception:
+            pass
+    if extra_text:
+        tg_send_text(chat_id, extra_text)
+    return result
+
+def bot_send(chat_key, message, attachment=None, photo_bytes=None, filename='image.jpg'):
+    platform, raw_id = split_chat_key(chat_key)
+    if platform == 'tg':
+        if photo_bytes:
+            return tg_send_photo(raw_id, photo_bytes, message or '', filename)
+        if isinstance(attachment, (bytes, bytearray)):
+            return tg_send_photo(raw_id, attachment, message or '', filename)
+        return tg_send_text(raw_id, message or '')
+    if not VK_SESSION:
+        raise RuntimeError("VK сессия ещё не создана")
+    payload = {
+        'peer_id': int(raw_id),
+        'message': '' if message is None else str(message),
+        'random_id': rnd_id(),
+    }
+    if attachment and not isinstance(attachment, (bytes, bytearray)):
+        payload['attachment'] = attachment
+    return VK_SESSION.method('messages.send', payload)
+
+TG_SLASH_COMMANDS = {
+    'start': '!команды',
+    'help': '!команды',
+    'commands': '!команды',
+    'команды': '!команды',
+    'помощь': '!помощь',
+    'бот': '!бот',
+    'bgo': '!бго',
+    'бго': '!бго',
+    'koloda': '!колода',
+    'колода': '!колода',
+    'deck': '!deck',
+    'info': '!инфо',
+    'инфо': '!инфо',
+    'promo': '!промокоды',
+    'promocodes': '!промокоды',
+    'промокоды': '!промокоды',
+    'промо': '!промо',
+    'top': '!топ',
+    'топ': '!топ',
+    'contest': '!конкурс',
+    'конкурс': '!конкурс',
+    'cache': '!кэш',
+    'кэш': '!кэш',
+}
+
+def normalize_telegram_text(text):
+    text = (text or '').strip()
+    if not text.startswith('/'):
+        return text
+    first, *rest = text.split(None, 1)
+    cmd = first[1:]
+    if '@' in cmd:
+        cmd = cmd.split('@', 1)[0]
+    mapped = TG_SLASH_COMMANDS.get(cmd.lower())
+    if not mapped:
+        return text
+    arg = rest[0] if rest else ''
+    return (mapped + (' ' + arg if arg else '')).strip()
 
 def moscow_now():
     return datetime.datetime.utcnow() + MOSCOW_OFFSET
@@ -332,16 +523,13 @@ _gist_worker_started = False
 _BOT_STATE_SOURCE = 'empty'
 
 def _normalize_contest_chats(raw):
-    """Список peer_id чатов с включённым конкурсом → уникальные int."""
+    """Список чатов конкурса → уникальные ключи vk:<id> / tg:<id>."""
     out, seen = [], set()
     if not isinstance(raw, (list, tuple)):
         return out
     for item in raw:
-        try:
-            cid = int(item)
-        except Exception:
-            continue
-        if cid in seen:
+        cid = to_chat_key(item)
+        if not cid or cid in seen:
             continue
         seen.add(cid)
         out.append(cid)
@@ -385,8 +573,8 @@ def _normalize_bot_state(data):
     if not isinstance(data, dict):
         data = {}
     return {
-        'scores': data.get('scores') if isinstance(data.get('scores'), dict) else {},
-        'state': data.get('state') if isinstance(data.get('state'), dict) else {},
+        'scores': _migrate_chat_map(data.get('scores') if isinstance(data.get('scores'), dict) else {}),
+        'state': _migrate_chat_map(data.get('state') if isinstance(data.get('state'), dict) else {}),
         'meta': data.get('meta') if isinstance(data.get('meta'), dict) else {},
         'contest_chats': _normalize_contest_chats(
             data.get('contest_chats', data.get('chats'))
@@ -609,20 +797,18 @@ CONTEST_META   = _contests_data.get('meta') or {}
 INFO_LINKS     = list(_contests_data.get('info_links') or [])
 PROMOCODES     = list(_contests_data.get('promocodes') or [])
 # Чаты конкурса: приоритет Gist/bot_data → legacy contest_chats.json → env (только дополняет)
-CONTEST_CHATS  = list(_contests_data.get('contest_chats') or [])
+CONTEST_CHATS  = _normalize_contest_chats(_contests_data.get('contest_chats') or [])
 if not CONTEST_CHATS:
     CONTEST_CHATS = _normalize_contest_chats(load_json(CONTEST_CHATS_FILE, []))
 CLUE_INDEX     = load_json(CLUE_INDEX_FILE, {"index": 0})
 
-# env CONTEST_CHATS=id1,id2 — только ДОБАВЛЯЕТ чаты, больше не затирает список из Gist
+# env CONTEST_CHATS=id1,id2 или vk:id / tg:id — только ДОБАВЛЯЕТ чаты
 _env_chats = os.environ.get("CONTEST_CHATS", "")
 if _env_chats:
     for c in _env_chats.split(","):
-        c = c.strip()
-        if c.isdigit():
-            cid = int(c)
-            if cid not in CONTEST_CHATS:
-                CONTEST_CHATS.append(cid)
+        cid = to_chat_key(c.strip())
+        if cid and cid not in CONTEST_CHATS:
+            CONTEST_CHATS.append(cid)
 
 # Локальный кэш всегда; в Gist на старте пушим миграцию / актуальный список чатов
 save_bot_state(sync_gist=False)
@@ -945,7 +1131,7 @@ def send_resolved_card(vk_session, peer_id, chosen_command, card_name_ru, card_q
         )
 
     cached = ATTACHMENT_CACHE.get(cache_key) or ATTACHMENT_CACHE.get(cache_key_query)
-    if cached:
+    if cached and chat_platform(peer_id) == 'vk':
         vk_session.method('messages.send', {
             'peer_id': peer_id, 'message': response_msg,
             'attachment': cached, 'random_id': rnd_id()
@@ -998,6 +1184,9 @@ def send_resolved_card(vk_session, peer_id, chosen_command, card_name_ru, card_q
                 with CACHE_LOCK:
                     CARD_JPEG_CACHE[jpeg_key] = card_jpeg
                 disk_cache_put('jpeg', jpeg_key, card_jpeg)
+            if chat_platform(peer_id) == 'tg':
+                bot_send(peer_id, response_msg, photo_bytes=card_jpeg, filename='card.jpg')
+                return True
             attachment = upload_and_get_attachment(vk_session, card_jpeg, 'card.jpg', peer_id)
             ATTACHMENT_CACHE[cache_key] = attachment
             ATTACHMENT_CACHE[cache_key_query] = attachment
@@ -2026,6 +2215,9 @@ def format_deck_caption(deck_obj, game_code=''):
     return "\n".join(x for x in lines if x is not None)
 
 def send_deck_image(vk_session, peer_id, img_bytes, message=' '):
+    if chat_platform(peer_id) == 'tg':
+        bot_send(peer_id, message or ' ', photo_bytes=img_bytes, filename='deck.jpg')
+        return None
     cache_key = hashlib.sha1(img_bytes or b'').hexdigest()
     with CACHE_LOCK:
         attachment = DECK_ATTACHMENT_CACHE.get(cache_key)
@@ -2098,9 +2290,12 @@ def prepare_card_square_jpeg(photo_content, max_side=800):
 
 def upload_and_get_attachment(vk_session, img_bytes, filename, peer_id):
     last_error = None
+    _, raw_peer = split_chat_key(peer_id)
+    peer_id = int(raw_peer)
+    vk_api_session = getattr(vk_session, 'vk_session', None) or vk_session
     for attempt in range(5):
         try:
-            up_srv = vk_session.method('photos.getMessagesUploadServer', {'peer_id': peer_id})
+            up_srv = vk_api_session.method('photos.getMessagesUploadServer', {'peer_id': peer_id})
             upload_url = up_srv['response']['upload_url'] if 'response' in up_srv else up_srv['upload_url']
             upload_resp = requests.post(upload_url, files={'photo': (filename, img_bytes, 'image/jpeg')}, timeout=30).json()
             photo_val = upload_resp.get('photo')
@@ -2108,7 +2303,7 @@ def upload_and_get_attachment(vk_session, img_bytes, filename, peer_id):
                 last_error = f"empty photo: {upload_resp}"
                 time.sleep(2 + attempt * 2)
                 continue
-            save_resp = vk_session.method('photos.saveMessagesPhoto', {
+            save_resp = vk_api_session.method('photos.saveMessagesPhoto', {
                 'photo': upload_resp.get('photo', ''), 'server': upload_resp.get('server', ''), 'hash': upload_resp.get('hash', '')
             })
             actual_data = save_resp['response'] if 'response' in save_resp else save_resp
@@ -2545,10 +2740,14 @@ def send_contest_clue(vk_session, chat_id, state, img_bytes=None, is_hourly=Fals
             if is_hourly else
             "На картинке — очень мелкий чёрно-белый фрагмент арта."
         )
+    clue_text = f"{lead}\n\n{body} Что это за карта?\n{reward_line}"
+    if chat_platform(chat_id) == 'tg':
+        bot_send(chat_id, clue_text, photo_bytes=crop, filename='clue.jpg')
+        return
     attachment = upload_and_get_attachment(vk_session, crop, 'clue.jpg', chat_id)
     vk_session.method('messages.send', {
         'peer_id': chat_id,
-        'message': f"{lead}\n\n{body} Что это за карта?\n{reward_line}",
+        'message': clue_text,
         'attachment': attachment,
         'random_id': rnd_id(),
     })
@@ -2591,11 +2790,14 @@ def reveal_contest_answer(vk_session, chat_id, state, reason='delay'):
         img, _ = download_card_image_fast(card_name)
         if img:
             card_jpeg = prepare_card_square_jpeg(img)
-            attachment = upload_and_get_attachment(vk_session, card_jpeg, 'card.jpg', chat_id)
-            vk_session.method('messages.send', {
-                'peer_id': chat_id, 'message': card_name,
-                'attachment': attachment, 'random_id': rnd_id()
-            })
+            if chat_platform(chat_id) == 'tg':
+                bot_send(chat_id, card_name, photo_bytes=card_jpeg, filename='card.jpg')
+            else:
+                attachment = upload_and_get_attachment(vk_session, card_jpeg, 'card.jpg', chat_id)
+                vk_session.method('messages.send', {
+                    'peer_id': chat_id, 'message': card_name,
+                    'attachment': attachment, 'random_id': rnd_id()
+                })
     except Exception as e:
         print(f"[CONTEST REVEAL ERROR] chat={chat_id}: {e}", flush=True)
 
@@ -2677,7 +2879,7 @@ def process_delayed_contest_reveals(vk_session):
             continue
         if (now - first_at).total_seconds() < CONTEST_REVEAL_DELAY_SEC:
             continue
-        chat_id = int(chat_id_str)
+        chat_id = to_chat_key(chat_id_str) or chat_id_str
         reveal_contest_answer(vk_session, chat_id, state, reason='delay')
         changed = True
         print(f"[CONTEST REVEAL] chat={chat_id} карта=«{state.get('card_name')}»", flush=True)
@@ -2704,7 +2906,7 @@ def process_hourly_contest_hints(vk_session):
             state['reward'] = int(state.get('reward') or CONTEST_FIRST_REWARD) * 2
         state['last_hint_at'] = now.isoformat()
         changed = True
-        chat_id = int(chat_id_str)
+        chat_id = to_chat_key(chat_id_str) or chat_id_str
         try:
             img_bytes = None
             if state.get('clue_type') in ('blur', 'fragment'):
@@ -2727,7 +2929,7 @@ def end_contest_timeout(vk_session):
     for chat_id_str, state in CONTEST_STATE.items():
         if state.get('revealed'):
             continue
-        chat_id = int(chat_id_str)
+        chat_id = to_chat_key(chat_id_str) or chat_id_str
         reveal_contest_answer(vk_session, chat_id, state, reason='timeout')
         changed = True
     if changed:
@@ -2736,8 +2938,15 @@ def end_contest_timeout(vk_session):
 
 # ==================== УПРАВЛЕНИЕ БЕЛЫМ СПИСКОМ ЧАТОВ ====================
 
-def is_owner(user_id):
-    return OWNER_ID and user_id == OWNER_ID
+def is_owner(user_id, chat_key=None, platform=None):
+    try:
+        uid = int(user_id)
+    except Exception:
+        return False
+    plat = platform or (chat_platform(chat_key) if chat_key is not None else 'vk')
+    if plat == 'tg':
+        return bool(TELEGRAM_OWNER_ID) and uid == int(TELEGRAM_OWNER_ID)
+    return bool(OWNER_ID) and uid == int(OWNER_ID)
 
 # ==================== !инфо / !промокоды ====================
 
@@ -2807,7 +3016,7 @@ def handle_info_command(vk_session, peer_id, user_id, text_clean):
         })
         return
 
-    if not is_owner(user_id):
+    if not is_owner(user_id, peer_id):
         vk_session.method('messages.send', {
             'peer_id': peer_id,
             'message': "❌ Менять список ссылок может только владелец бота.\nСмотреть: !инфо",
@@ -2844,7 +3053,7 @@ def handle_promo_command(vk_session, peer_id, user_id, text_clean, prefix):
         })
         return
 
-    if not is_owner(user_id):
+    if not is_owner(user_id, peer_id):
         vk_session.method('messages.send', {
             'peer_id': peer_id,
             'message': "❌ Менять промокоды может только владелец бота.\nСмотреть: !промокоды",
@@ -2868,17 +3077,19 @@ def handle_promo_command(vk_session, peer_id, user_id, text_clean, prefix):
     })
 
 def add_contest_chat(peer_id):
-    if peer_id not in CONTEST_CHATS:
-        CONTEST_CHATS.append(int(peer_id))
+    chat_key = to_chat_key(peer_id)
+    if chat_key and chat_key not in CONTEST_CHATS:
+        CONTEST_CHATS.append(chat_key)
         save_bot_state(sync_gist=True, flush_now=True)
-        print(f"[CONTEST CHATS] +{peer_id}; всего={len(CONTEST_CHATS)}", flush=True)
+        print(f"[CONTEST CHATS] +{chat_key}; всего={len(CONTEST_CHATS)}", flush=True)
         return True
     return False
 
 def remove_contest_chat(peer_id):
-    if peer_id in CONTEST_CHATS:
-        CONTEST_CHATS.remove(peer_id)
-        CONTEST_STATE.pop(str(peer_id), None)
+    chat_key = to_chat_key(peer_id) or peer_id
+    if chat_key in CONTEST_CHATS:
+        CONTEST_CHATS.remove(chat_key)
+        CONTEST_STATE.pop(str(chat_key), None)
         save_bot_state(sync_gist=True, flush_now=True)
         print(f"[CONTEST CHATS] -{peer_id}; всего={len(CONTEST_CHATS)}", flush=True)
         return True
@@ -2890,7 +3101,7 @@ def show_contest_chats(vk_session, peer_id):
     else:
         lines = [f"📋 Чаты в конкурсе ({len(CONTEST_CHATS)}):"]
         for i, cid in enumerate(CONTEST_CHATS, 1):
-            tag = " ← этот чат" if cid == peer_id else ""
+            tag = " ← этот чат" if str(cid) == str(peer_id) else ""
             lines.append(f"{i}. {cid}{tag}")
         msg = "\n".join(lines)
     vk_session.method('messages.send', {'peer_id': peer_id, 'message': msg, 'random_id': rnd_id()})
@@ -2982,7 +3193,7 @@ def process_monthly_score_reset(vk_session):
         summaries.append(f"Чат {chat_id_str}:\n{msg}")
         try:
             vk_session.method('messages.send', {
-                'peer_id': int(chat_id_str),
+                'peer_id': to_chat_key(chat_id_str) or chat_id_str,
                 'message': msg,
                 'random_id': rnd_id(),
             })
@@ -2993,14 +3204,16 @@ def process_monthly_score_reset(vk_session):
     if ADMIN_VK_ID:
         admin_msg = "📢 Месячный отчёт рейтингов\n\n" + "\n\n———\n\n".join(summaries[:20])
         try:
-            vk_session.method('messages.send', {
-                'peer_id': ADMIN_VK_ID,
-                'message': admin_msg[:4000],
-                'random_id': rnd_id(),
-            })
+            bot_send(f"vk:{ADMIN_VK_ID}", admin_msg[:4000])
         except Exception as e:
             print(f"[MONTHLY REPORT ADMIN ERROR] {e}", flush=True)
             # ЛС админу не блокирует сброс, если чаты уже получили отчёт
+    if TELEGRAM_OWNER_ID:
+        admin_msg = "📢 Месячный отчёт рейтингов\n\n" + "\n\n———\n\n".join(summaries[:20])
+        try:
+            bot_send(f"tg:{TELEGRAM_OWNER_ID}", admin_msg[:4000])
+        except Exception as e:
+            print(f"[MONTHLY REPORT TG ADMIN ERROR] {e}", flush=True)
 
     if not sent_ok and chat_ids:
         print("[MONTHLY REPORT] Есть ошибки отправки в чаты — сброс отложен", flush=True)
@@ -3023,9 +3236,9 @@ def add_score(chat_id, user_id, user_name, points):
 
 def maybe_award_command_score(vk_session, peer_id, user_id):
     """+5 за полезные команды в чатах конкурса (не больше 3 начислений в сутки)."""
-    if peer_id not in CONTEST_CHATS:
+    if (to_chat_key(peer_id) or peer_id) not in CONTEST_CHATS:
         return False
-    if not user_id or user_id <= 0:
+    if not user_id or int(user_id) <= 0:
         return False
 
     chat_id_str = str(peer_id)
@@ -3053,6 +3266,8 @@ def maybe_award_command_score(vk_session, peer_id, user_id):
 def fetch_users_names(vk_session, user_ids):
     if not user_ids:
         return {}
+    if getattr(vk_session, 'platform', 'vk') == 'tg':
+        return {}
     names = {}
     try:
         result = vk_session.method('users.get', {'user_ids': ','.join(str(uid) for uid in user_ids)})
@@ -3067,11 +3282,16 @@ def fetch_users_names(vk_session, user_ids):
     return names
 
 def refresh_chat_names(vk_session, chat_id_str):
+    if chat_platform(chat_id_str) == 'tg':
+        return
     chat_data = CHAT_SCORES.get(chat_id_str, {})
     user_ids = [uid for uid in chat_data.keys() if uid != '_reset_month' and uid.isdigit()]
     if not user_ids:
         return
-    fresh_names = fetch_users_names(vk_session, user_ids)
+    vk_names_session = vk_session
+    if getattr(vk_session, 'platform', 'vk') != 'vk':
+        vk_names_session = BotSession('vk', VK_SESSION)
+    fresh_names = fetch_users_names(vk_names_session, user_ids)
     updated = False
     for uid in user_ids:
         new_name = fresh_names.get(uid)
@@ -3163,8 +3383,14 @@ def monthly_reset_scheduler(vk_session=None):
 
 def get_user_name(vk_session, user_id):
     uid = str(user_id or '')
-    if uid and uid in USER_NAME_CACHE:
+    platform = getattr(vk_session, 'platform', 'vk')
+    cache_key = f"{platform}:{uid}" if uid else ''
+    if cache_key and cache_key in USER_NAME_CACHE:
+        return USER_NAME_CACHE[cache_key]
+    if uid and uid in USER_NAME_CACHE and platform == 'vk':
         return USER_NAME_CACHE[uid]
+    if platform == 'tg':
+        return "Игрок"
     try:
         result = vk_session.method('users.get', {'user_ids': user_id})
         users = result if isinstance(result, list) else result.get('response', [])
@@ -3172,6 +3398,7 @@ def get_user_name(vk_session, user_id):
             name = f"{users[0].get('first_name', '')} {users[0].get('last_name', '')}".strip()
             if uid and name:
                 USER_NAME_CACHE[uid] = name
+                USER_NAME_CACHE[f"vk:{uid}"] = name
             return name or "Игрок"
     except:
         pass
@@ -3193,6 +3420,7 @@ def format_bot_commands():
         "",
         "ℹ️ Справка",
         "!команды — этот список",
+        "В Telegram те же команды можно писать через /: /бго Афари",
         "!инфо — полезные ссылки и паблики",
         "!промокоды — актуальные промокоды",
         "!топ — рейтинг чата за месяц",
@@ -3215,10 +3443,15 @@ def format_bot_commands():
 
 def handle_message(vk_session, message_obj):
     raw_text = message_obj.get('text', '').strip()
-    peer_id  = message_obj.get('peer_id')
+    peer_id  = to_chat_key(message_obj.get('peer_id')) or message_obj.get('peer_id')
     user_id  = message_obj.get('from_id')
+    incoming_name = (message_obj.get('user_name') or '').strip()
+    if incoming_name and user_id:
+        USER_NAME_CACHE[f"{chat_platform(peer_id)}:{user_id}"] = incoming_name
 
     text_clean = re.sub(r'\[club\d+\|@?[^\]]+\]\s*', '', raw_text).strip()
+    if chat_platform(peer_id) == 'tg':
+        text_clean = normalize_telegram_text(text_clean)
     text_lower = text_clean.lower()
 
     if text_lower in ("!команды", "!commands", "!help", "!помощь", "!бот"):
@@ -3234,7 +3467,7 @@ def handle_message(vk_session, message_obj):
         "!конкурс +", "!конкурс+", "!конкурс добавить",
         "!конкурс вкл", "!конкурс включить",
     ):
-        if is_owner(user_id):
+        if is_owner(user_id, peer_id):
             added = add_contest_chat(peer_id)
             msg = (
                 "✅ Чат добавлен в конкурс! Каждый день в 20:00 — «Угадай карту».\n"
@@ -3251,7 +3484,7 @@ def handle_message(vk_session, message_obj):
         "!конкурс -", "!конкурс-", "!конкурс удалить",
         "!конкурс выкл", "!конкурс выключить",
     ):
-        if is_owner(user_id):
+        if is_owner(user_id, peer_id):
             removed = remove_contest_chat(peer_id)
             msg = (
                 "✅ Чат удалён из конкурса. Список обновлён в облаке."
@@ -3264,7 +3497,7 @@ def handle_message(vk_session, message_obj):
         return
 
     if text_lower in ("!конкурс список", "!конкурс"):
-        if is_owner(user_id):
+        if is_owner(user_id, peer_id):
             show_contest_chats(vk_session, peer_id)
         else:
             vk_session.method('messages.send', {
@@ -3274,7 +3507,7 @@ def handle_message(vk_session, message_obj):
         return
 
     if text_lower in ("!кэш", "!кэш сброс", "!cache", "!cache reset"):
-        if not is_owner(user_id):
+        if not is_owner(user_id, peer_id):
             vk_session.method('messages.send', {
                 'peer_id': peer_id,
                 'message': "❌ Сбрасывать кэш может только владелец бота.",
@@ -3338,8 +3571,8 @@ def handle_message(vk_session, message_obj):
         return
 
     # Викторина: без баллов за обычные сообщения; имя VK берём только при верном ответе
-    if peer_id in CONTEST_CHATS and user_id and user_id > 0:
-        if check_contest_answer(vk_session, peer_id, user_id, None, text_clean):
+    if peer_id in CONTEST_CHATS and user_id and int(user_id) > 0:
+        if check_contest_answer(vk_session, peer_id, user_id, incoming_name or None, text_clean):
             return
 
     if text_lower in ("!топ", "!top"):
@@ -3548,25 +3781,88 @@ def warmup_runtime_caches():
         print(f"[WARMUP ERROR] {e}", flush=True)
         traceback.print_exc()
 
-def run_vk_bot():
-    bootstrap_disk_caches()
-    threading.Thread(target=update_site_files_index, daemon=True).start()
-    threading.Thread(target=warmup_runtime_caches, daemon=True).start()
-    threading.Thread(target=cache_revalidate_loop, daemon=True).start()
-    vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
-    threading.Thread(target=contest_scheduler, args=(vk_session,), daemon=True).start()
-    threading.Thread(target=watchdog_loop, daemon=True).start()
-    gist_status = "ON" if (GITHUB_TOKEN and GIST_ID) else "OFF"
-    print(
-        f"Планировщики: конкурс/подсказки/месячный отчёт "
-        f"({len(CONTEST_CHATS)} чатов) + watchdog; "
-        f"Gist sync={gist_status}; "
-        f"state={len(CONTEST_STATE)}, scores={len(CHAT_SCORES)}",
-        flush=True,
-    )
-    if not OWNER_ID:
-        print("⚠️ OWNER_ID не задан — управление конкурсом недоступно!", flush=True)
+def telegram_display_name(user):
+    if not isinstance(user, dict):
+        return ''
+    name = f"{user.get('first_name') or ''} {user.get('last_name') or ''}".strip()
+    return name or (user.get('username') or '')
 
+def telegram_bot_was_added(message):
+    members = message.get('new_chat_members') or []
+    if not TG_BOT_ID:
+        return False
+    return any(int(m.get('id') or 0) == int(TG_BOT_ID) for m in members if isinstance(m, dict))
+
+def handle_telegram_update(update):
+    message = update.get('message') or update.get('edited_message')
+    if not isinstance(message, dict):
+        return
+    chat = message.get('chat') or {}
+    user = message.get('from') or {}
+    chat_id = chat.get('id')
+    user_id = user.get('id')
+    if chat_id is None:
+        return
+    peer_id = to_chat_key(chat_id, 'tg')
+    session = BotSession('tg')
+    if telegram_bot_was_added(message):
+        bot_send(peer_id, "Бот подключён к чату. Команды: !команды")
+        return
+    if user.get('is_bot'):
+        return
+    text = message.get('text') or message.get('caption') or ''
+    if not str(text).strip():
+        return
+    _safe_handle(session, {
+        'text': text,
+        'peer_id': peer_id,
+        'from_id': user_id,
+        'user_name': telegram_display_name(user),
+        'platform': 'tg',
+    })
+
+def run_telegram_bot():
+    global TG_BOT_ID, TG_BOT_USERNAME
+    if not TELEGRAM_TOKEN:
+        print("[TG] TELEGRAM_TOKEN не задан — Telegram выключен", flush=True)
+        return
+    try:
+        tg_api('deleteWebhook', {'drop_pending_updates': False})
+        me = tg_api('getMe') or {}
+        TG_BOT_ID = me.get('id')
+        TG_BOT_USERNAME = me.get('username') or ''
+        print(f"[TG] Бот @{TG_BOT_USERNAME} слушает Telegram...", flush=True)
+    except Exception as e:
+        print(f"[TG START ERROR] {e}", flush=True)
+    if not TELEGRAM_OWNER_ID:
+        print("⚠️ TELEGRAM_OWNER_ID не задан — управление конкурсом в Telegram недоступно!", flush=True)
+
+    offset = 0
+    while True:
+        try:
+            updates = tg_api('getUpdates', {
+                'offset': offset,
+                'timeout': 25,
+                'allowed_updates': ['message'],
+            }, timeout=40) or []
+            update_heartbeat()
+            for update in updates:
+                try:
+                    offset = max(offset, int(update.get('update_id') or 0) + 1)
+                except Exception:
+                    pass
+                threading.Thread(target=handle_telegram_update, args=(update,), daemon=True).start()
+        except (RequestsReadTimeout, Urllib3ReadTimeoutError, requests.exceptions.Timeout):
+            update_heartbeat()
+            continue
+        except Exception as e:
+            print(f"[TG LOOP ERROR] {e} — повтор через 3 сек", flush=True)
+            traceback.print_exc()
+            update_heartbeat()
+            time.sleep(3)
+
+def run_vk_loop(vk_session):
+    bot = BotSession('vk', vk_session)
     while True:
         try:
             bot_longpoll = VkBotLongPoll(vk_session, group_id=GROUP_ID)
@@ -3578,9 +3874,12 @@ def run_vk_bot():
                     update_heartbeat()
                     for event in events:
                         if event.type == VkBotEventType.MESSAGE_NEW:
+                            raw = dict(event.obj.message)
+                            raw['peer_id'] = to_chat_key(raw.get('peer_id'), 'vk')
+                            raw['platform'] = 'vk'
                             threading.Thread(
                                 target=_safe_handle,
-                                args=(vk_session, event.obj.message),
+                                args=(bot, raw),
                                 daemon=True,
                             ).start()
                 except (RequestsReadTimeout, Urllib3ReadTimeoutError, requests.exceptions.Timeout) as e:
@@ -3604,6 +3903,49 @@ def run_vk_bot():
             traceback.print_exc()
             update_heartbeat()
             time.sleep(5)
+
+def run_vk_bot():
+    global VK_SESSION
+    bootstrap_disk_caches()
+    threading.Thread(target=update_site_files_index, daemon=True).start()
+    threading.Thread(target=warmup_runtime_caches, daemon=True).start()
+    threading.Thread(target=cache_revalidate_loop, daemon=True).start()
+
+    vk_session = None
+    if VK_TOKEN:
+        vk_session = vk_api.VkApi(token=VK_TOKEN, api_version='5.199')
+        VK_SESSION = vk_session
+    else:
+        print("[VK] VK_TOKEN не задан — ВК выключен", flush=True)
+
+    scheduler_session = BotSession('vk', vk_session) if vk_session else BotSession('tg')
+    threading.Thread(target=contest_scheduler, args=(scheduler_session,), daemon=True).start()
+    threading.Thread(target=watchdog_loop, daemon=True).start()
+    if TELEGRAM_TOKEN:
+        threading.Thread(target=run_telegram_bot, daemon=True).start()
+
+    gist_status = "ON" if (GITHUB_TOKEN and GIST_ID) else "OFF"
+    print(
+        f"Планировщики: конкурс/подсказки/месячный отчёт "
+        f"({len(CONTEST_CHATS)} чатов) + watchdog; "
+        f"Gist sync={gist_status}; "
+        f"state={len(CONTEST_STATE)}, scores={len(CHAT_SCORES)}; "
+        f"vk={'ON' if VK_TOKEN else 'OFF'}, tg={'ON' if TELEGRAM_TOKEN else 'OFF'}",
+        flush=True,
+    )
+    if VK_TOKEN and not OWNER_ID:
+        print("⚠️ OWNER_ID не задан — управление конкурсом недоступно!", flush=True)
+
+    if vk_session:
+        run_vk_loop(vk_session)
+        return
+    if TELEGRAM_TOKEN:
+        run_telegram_bot()
+        return
+    print("❌ Не заданы ни VK_TOKEN, ни TELEGRAM_TOKEN", flush=True)
+    while True:
+        update_heartbeat()
+        time.sleep(30)
 
 if __name__ == '__main__':
     # Flask в фоне (пинги Render), бот — в главном потоке
