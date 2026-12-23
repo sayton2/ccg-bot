@@ -75,8 +75,8 @@ COMMAND_SCORE_DAILY_LIMIT = 3   # макс. начислений за коман
 BASE_CONTEST_REWARD = CONTEST_FIRST_REWARD  # совместимость со старым полем reward
 HINT_INTERVAL_SEC = 1800  # подсказки каждые 30 минут
 # Доля стороны карты / сила blur: старт и первые 2 подсказки слабые, дальше легче
-BLUR_CROP_RATIOS = [0.12, 0.15, 0.22, 0.34, 0.48, 0.62, 0.75]
-FRAGMENT_CROP_RATIOS = [0.11, 0.14, 0.20, 0.32, 0.45, 0.58, 0.72]
+BLUR_CROP_RATIOS = [0.15, 0.15, 0.22, 0.34, 0.48, 0.62, 0.75]
+FRAGMENT_CROP_RATIOS = [0.14, 0.14, 0.20, 0.32, 0.45, 0.58, 0.72]
 TEXT_REVEAL_RATIOS = [0.08, 0.10, 0.18, 0.32, 0.50, 0.70, 0.92]
 # Радиус GaussianBlur по уровню подсказки (сильнее на старте)
 BLUR_RADII = [30, 26, 20, 14, 10, 7, 4]
@@ -94,6 +94,14 @@ ELEMENT_NAMES_RU = {
 TYPE_NAMES_RU = {
     'creature': 'Существо', 'spell': 'Заклинание',
     'equipment': 'Экипировка', 'hero': 'Герой',
+}
+CARD_TYPE_ALIASES = {
+    'unit': 'creature',
+    'creature': 'creature',
+    'spell': 'spell',
+    'weapon': 'equipment',
+    'equipment': 'equipment',
+    'hero': 'hero',
 }
 
 # Watchdog: мягкий контроль зависания long poll (без убийства на обычных ReadTimeout)
@@ -2336,17 +2344,65 @@ def get_random_card():
         print(f"[RANDOM CARD ERROR] {e}", flush=True)
     return None
 
+def html_to_text(html):
+    """HTML карточки → обычный текст с пробелами между полями."""
+    text = str(html or '')
+    text = re.sub(r'(?i)<br\s*/?>', '\n', text)
+    text = re.sub(r'(?i)</(?:p|div|span|li|h[1-6]|tr|td)>', '\n', text)
+    text = re.sub(r'<[^>]+>', ' ', text)
+    text = text.replace('\xa0', ' ')
+    text = re.sub(r'[ \t]+', ' ', text)
+    text = re.sub(r'\n+', '\n', text)
+    return text.strip()
+
+def parse_card_cost_from_content(html_or_text):
+    """Стоимость карты из шапки описания: «🪙 10», не из текста способности."""
+    text = html_to_text(html_or_text) if '<' in str(html_or_text or '') else str(html_or_text or '')
+    m = re.search(r'🪙\s*(\d+)', text)
+    if not m:
+        return None
+    try:
+        return int(m.group(1))
+    except Exception:
+        return None
+
+def strip_card_stats_header(text):
+    """Убирает из текста способности стоимость/атаку/здоровье, чтобы они не путали подсказку."""
+    raw = str(text or '').strip()
+    if not raw:
+        return ''
+    cleaned = re.sub(
+        r'^\s*(?:🪙\s*\d+\s*)?(?:⚔️\s*\d+\s*)?(?:❤️\s*\d+\s*)?',
+        '',
+        raw,
+        count=1,
+    )
+    lines = []
+    started = False
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if not started and re.fullmatch(r'(?:🪙|⚔️|❤️|\d+|\s)+', s or ''):
+            continue
+        if s:
+            started = True
+            lines.append(s)
+    return "\n".join(lines).strip() or cleaned.strip()
+
+def normalize_card_type(raw_type):
+    t = str(raw_type or '').strip().lower()
+    return CARD_TYPE_ALIASES.get(t, t if t in TYPE_NAMES_RU else '')
+
 def _parse_card_type(class_list):
     for cls in class_list or []:
         m = re.match(r'mmf_(?:type|card_type)-(\w+)', str(cls), re.I)
         if m:
-            t = m.group(1).lower()
-            if t in TYPE_NAMES_RU:
-                return t
+            mapped = normalize_card_type(m.group(1))
+            if mapped:
+                return mapped
         low = str(cls).lower()
-        for key in TYPE_NAMES_RU:
-            if key in low:
-                return key
+        for alias, mapped in CARD_TYPE_ALIASES.items():
+            if alias in low:
+                return mapped
     return ''
 
 def _lookup_game_card_by_title(card_name):
@@ -2388,7 +2444,7 @@ def extract_contest_card_region(img, inset_ratio=None):
 def make_contest_crop(img_bytes, clue_type, center_rel=None, size_ratio=0.12, blur_radius=None):
     """
     Кроп фрагмента только внутри рамки карты.
-    size_ratio — доля min(w,h); на старте ~11–12%.
+    size_ratio — доля min(w,h); на старте как у первой подсказки.
     center_rel — (cx, cy) в долях [0..1] относительно внутренней области карты.
     """
     try:
@@ -2459,7 +2515,8 @@ def _text_ability_keep(word_count, hint_level):
 
 def mask_ability_text(card_text, card_name, reveal_ratio=0.08, hint_level=None):
     """Урезанный текст способности без имени карты."""
-    text = re.sub(r'<[^>]+>', '', card_text or '')
+    text = html_to_text(card_text) if '<' in str(card_text or '') else str(card_text or '')
+    text = strip_card_stats_header(text)
     text = re.sub(r'\s+', ' ', text.strip())
     if not text:
         return "███"
@@ -2593,16 +2650,19 @@ def _prepare_contest_round(card, clue_type):
         except Exception:
             pass
     content_html = card.get('content', {}).get('rendered', '')
-    card_text = re.sub(r'<[^>]+>', '', content_html).strip()
+    content_text = html_to_text(content_html)
+    card_text = strip_card_stats_header(content_text)
 
     game_card = _lookup_game_card_by_title(card_name)
-    cost = game_card.get('cost')
-    try:
-        cost = int(cost) if cost is not None and cost != '' else None
-    except Exception:
-        cost = None
+    cost = parse_card_cost_from_content(content_html)
+    if cost is None:
+        cost = game_card.get('cost')
+        try:
+            cost = int(cost) if cost is not None and cost != '' else None
+        except Exception:
+            cost = None
     if not card_type:
-        card_type = str(game_card.get('type') or '').strip().lower()
+        card_type = normalize_card_type(game_card.get('type'))
     if not img_bytes and game_card.get('image'):
         image_url = game_card.get('image') or image_url
         img_bytes = download_image_url(image_url)
